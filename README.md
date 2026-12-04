@@ -23,6 +23,7 @@
 * **Smart File Launching:** Double-click video, audio, image, and text files to open them in their corresponding built-in tool.
 * **Themed Text Editor:** Edit plain text and source-code files inside a matching themed editor.
 * **Quick Terminal Access:** Type `cmd` in the address bar and press **Enter** to launch a terminal in the current vault folder.
+* **IDE:** You can `write` code and it show `Syntax highlighting` and it have a file tree and it looks good.
 
 ---
 
