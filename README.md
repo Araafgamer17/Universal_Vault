@@ -107,13 +107,14 @@ python main.py
 ## Project Layout
 
 ```text
-main.py
 Tools/
   Audio_player.py
   Picture_viewer.py
   Terminal.py
   Text_editor.py
   Video_player.py
+
+Main.py
 
 ```
 
