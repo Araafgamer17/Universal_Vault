@@ -34,14 +34,21 @@ class CommandLine(QLineEdit):
 
 
 class Terminal(QWidget):
-    def __init__(self, working_directory=None, display_root=None, display_path=None):
+    def __init__(
+        self,
+        working_directory=None,
+        display_root=None,
+        display_path=None,
+        master=None,
+    ):
         self._owns_app = QApplication.instance() is None
         if self._owns_app:
             self.app = QApplication(sys.argv)
         else:
             self.app = QApplication.instance()
 
-        super().__init__()
+        super().__init__(master)
+        self._embedded = master is not None
         self.working_directory = Path(working_directory or Path.cwd()).resolve()
         self.display_root = (
             str(Path(display_root).resolve()).rstrip("\\/")
@@ -59,7 +66,8 @@ class Terminal(QWidget):
         self._history = []
         self._history_index = 0
         self.setWindowTitle("Universal Vault Terminal")
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
+        if not self._embedded:
+            self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.resize(900, 600)
         self.setMinimumSize(480, 320)
         self._setup_ui()
@@ -160,6 +168,7 @@ class Terminal(QWidget):
         self.exit_btn = QPushButton("✕")
         self.exit_btn.setObjectName("exitBtn")
         self.exit_btn.clicked.connect(self.close)
+        self.exit_btn.setVisible(not self._embedded)
         header_layout.addWidget(self.exit_btn)
         root_layout.addWidget(self.header)
 
@@ -261,7 +270,8 @@ class Terminal(QWidget):
         self._append_output(f"\n[ SHELL ERROR: {self.process.errorString()} ]\n")
         if error == QProcess.ProcessError.FailedToStart:
             self.command_line.setEnabled(False)
-            self.close()
+            if not self._embedded:
+                self.close()
 
     def execute_command(self):
         command = self.command_line.text().strip()
@@ -305,7 +315,27 @@ class Terminal(QWidget):
             else "CRASHED"
         )
         self._append_output(f"\n[ SHELL EXITED: {exit_code} - {exit_reason} ]\n")
-        self.close()
+        if not self._embedded:
+            self.close()
+
+    def restart_shell(self):
+        if self.process.state() != QProcess.ProcessState.NotRunning:
+            return
+        self._close_requested = False
+        self._output_pending = ""
+        self._strip_root_separator = False
+        self._start_shell()
+
+    def request_shell_exit(self):
+        if self.process.state() == QProcess.ProcessState.NotRunning:
+            return
+        if not self._close_requested:
+            self._close_requested = True
+            self.command_line.setEnabled(False)
+            self._append_output("\n[ EXIT REQUESTED ]\n")
+            encoding = locale.getpreferredencoding(False)
+            line_ending = "\r\n" if os.name == "nt" else "\n"
+            self.process.write(("exit" + line_ending).encode(encoding, errors="replace"))
 
     def mousePressEvent(self, event):
         if (
@@ -335,13 +365,7 @@ class Terminal(QWidget):
             event.accept()
             return
 
-        if not self._close_requested:
-            self._close_requested = True
-            self.command_line.setEnabled(False)
-            self._append_output("\n[ EXIT REQUESTED ]\n")
-            encoding = locale.getpreferredencoding(False)
-            line_ending = "\r\n" if os.name == "nt" else "\n"
-            self.process.write(("exit" + line_ending).encode(encoding, errors="replace"))
+        self.request_shell_exit()
         event.ignore()
 
     def run(self):

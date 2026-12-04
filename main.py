@@ -3,6 +3,7 @@
 import atexit
 import os
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import stat
@@ -18,16 +19,51 @@ from tkinterdnd2 import DND_FILES, TkinterDnD
 
 BASE_DIR = Path(__file__).resolve().parent
 TOOLS_DIR = BASE_DIR / "Tools"
+TOOL_MODULES = {
+    "terminal": ("Tools.Terminal", "Terminal.py"),
+    "ide": ("Tools.IDE", "IDE.py"),
+    "audio_player": ("Tools.Audio_player", "Audio_player.py"),
+    "picture_viewer": ("Tools.Picture_viewer", "Picture_viewer.py"),
+    "text_editor": ("Tools.Text_editor", "Text_editor.py"),
+    "video_player": ("Tools.Video_player", "Video_player.py"),
+}
 
 TEMP_TRACKER = []
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".webm"}
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".wma", ".opus"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".ico"}
 TEXT_EXTENSIONS = {
-    ".txt", ".md", ".py", ".json", ".csv", ".log", ".xml", ".html", ".htm",
-    ".css", ".js", ".ts", ".yaml", ".yml", ".ini", ".toml", ".rst", ".sql",
-    ".sh", ".bat", ".ps1", ".c", ".h", ".cpp", ".java",
+    ".txt", ".md", ".py", ".pyi", ".pyw", ".json", ".csv", ".log", ".xml",
+    ".html", ".htm", ".css", ".js", ".jsx", ".ts", ".tsx", ".yaml", ".yml",
+    ".ini", ".toml", ".rst", ".sql", ".sh", ".bat", ".ps1", ".c", ".h",
+    ".cpp", ".java", ".cs", ".go", ".rs", ".php", ".rb", ".swift", ".kt",
+    ".kts",
 }
+CODE_EXTENSIONS = {
+    ".py", ".pyi", ".pyw", ".js", ".jsx", ".ts", ".tsx", ".html", ".htm",
+    ".css", ".json", ".yaml", ".yml", ".toml", ".sql", ".sh", ".bat",
+    ".ps1", ".c", ".h", ".cpp", ".java", ".cs", ".go", ".rs", ".php",
+    ".rb", ".swift", ".kt", ".kts",
+}
+
+
+def tool_command(tool_name: str, *args: str) -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--vault-tool", tool_name, *args]
+    script_name = TOOL_MODULES[tool_name][1]
+    return [sys.executable, str(TOOLS_DIR / script_name), *args]
+
+
+def run_bundled_tool() -> bool:
+    if len(sys.argv) < 2 or sys.argv[1] != "--vault-tool":
+        return False
+    if len(sys.argv) < 3 or sys.argv[2] not in TOOL_MODULES:
+        raise SystemExit("Missing or unknown bundled tool name.")
+
+    module_name = TOOL_MODULES[sys.argv[2]][0]
+    sys.argv = [sys.argv[0], *sys.argv[3:]]
+    runpy.run_module(module_name, run_name="__main__")
+    return True
 
 
 def _remove_readonly_and_retry(function, path, error):
@@ -266,6 +302,7 @@ class VaultBrowser:
         self.editor_sessions = {}
         self._editor_poll_scheduled = False
         self.terminal_sessions = {}
+        self.ide_sessions = {}
         self._terminal_poll_scheduled = False
         self.clipboard = None
         self._drag_x = 0
@@ -401,6 +438,9 @@ class VaultBrowser:
         tk.Button(toolbar, text="SAVE VAULT", **btn_params, command=self.save_vault_dialog).pack(
             side="left", padx=1
         )
+        tk.Button(toolbar, text="OPEN IDE", **btn_params, command=self.open_ide).pack(
+            side="left", padx=1
+        )
         tk.Button(toolbar, text="SELECT ALL", **btn_params, command=self.toggle_all).pack(
             side="left", padx=1
         )
@@ -466,6 +506,10 @@ class VaultBrowser:
         )
         self.context_menu.add_command(label=" OPEN", command=self.run_selected_ctx)
         self.context_actions["open"] = self.context_menu.index("end")
+        self.context_menu.add_command(
+            label=" OPEN WITH IDE", command=self.open_selected_with_ide
+        )
+        self.context_actions["open_ide"] = self.context_menu.index("end")
         self.context_menu.add_separator()
 
         self.new_submenu = tk.Menu(
@@ -488,6 +532,10 @@ class VaultBrowser:
         self.context_actions["import"] = self.context_menu.index("end")
         self.context_menu.add_command(label=" REFRESH", command=self.refresh_view)
         self.context_actions["refresh"] = self.context_menu.index("end")
+        self.context_menu.add_command(
+            label=" RENAME...", command=self.rename_selected
+        )
+        self.context_actions["rename"] = self.context_menu.index("end")
         self.context_menu.add_separator()
 
         self.org_submenu = tk.Menu(
@@ -562,6 +610,23 @@ class VaultBrowser:
             self.context_actions["open"],
             label=open_label,
             state="normal" if len(selection) == 1 else "disabled",
+        )
+        can_open_ide = bool(
+            selected_meta
+            and not selected_meta["is_dir"]
+            and os.path.splitext(selection[0])[1].lower() in CODE_EXTENSIONS
+            and not (self.terminal_sessions or self.ide_sessions)
+        )
+        self.context_menu.entryconfigure(
+            self.context_actions["open_ide"],
+            state="normal" if can_open_ide else "disabled",
+        )
+        can_rename = bool(
+            selected_meta and not (self.terminal_sessions or self.ide_sessions)
+        )
+        self.context_menu.entryconfigure(
+            self.context_actions["rename"],
+            state="normal" if can_rename else "disabled",
         )
         self.context_menu.entryconfigure(
             self.context_actions["extract"],
@@ -698,10 +763,10 @@ class VaultBrowser:
         return "break"
 
     def request_close(self):
-        if self.terminal_sessions:
+        if self.terminal_sessions or self.ide_sessions:
             messagebox.showwarning(
-                "Terminal Still Open",
-                "Exit the terminal first so its file changes can be saved to the vault.",
+                "Workspace Still Open",
+                "Close the terminal and IDE first so their file changes can be saved to the vault.",
                 parent=self.root,
             )
             return
@@ -725,9 +790,11 @@ class VaultBrowser:
         return work_dir
 
     def open_terminal(self):
-        if self.terminal_sessions:
+        if self.terminal_sessions or self.ide_sessions:
             show_themed_error(
-                self.root, "TERMINAL OPEN", "Close the current terminal before opening another."
+                self.root,
+                "WORKSPACE OPEN",
+                "Close the current terminal or IDE before opening another workspace.",
             )
             return
 
@@ -736,13 +803,12 @@ class VaultBrowser:
             working_dir = terminal_path(work_dir, self.current_dir) if self.current_dir else work_dir
             working_dir.mkdir(parents=True, exist_ok=True)
             process = subprocess.Popen(
-                [
-                    sys.executable,
-                    str(TOOLS_DIR / "terminal.py"),
+                tool_command(
+                    "terminal",
                     str(working_dir),
                     str(work_dir),
                     self.current_dir.replace("/", "\\") or "Vault",
-                ],
+                ),
                 cwd=str(working_dir),
             )
         except (OSError, ValueError) as error:
@@ -757,6 +823,58 @@ class VaultBrowser:
             "work_dir": work_dir,
         }
         self._schedule_terminal_poll()
+
+    def open_selected_with_ide(self):
+        selection = self.tree.selection()
+        if len(selection) != 1:
+            return
+
+        rel_path = selection[0]
+        meta = self.entries.get(rel_path)
+        if (
+            not meta
+            or meta["is_dir"]
+            or os.path.splitext(rel_path)[1].lower() not in CODE_EXTENSIONS
+        ):
+            return
+        if self.terminal_sessions or self.ide_sessions:
+            show_themed_error(
+                self.root,
+                "WORKSPACE OPEN",
+                "Close the current terminal or IDE before opening another workspace.",
+            )
+            return
+
+        work_dir = None
+        try:
+            work_dir = self._create_terminal_workspace()
+            ide_file = terminal_path(work_dir, rel_path)
+            process = subprocess.Popen(
+                tool_command("ide", str(work_dir), str(ide_file)),
+                cwd=str(work_dir),
+            )
+        except (OSError, ValueError) as error:
+            if work_dir is not None and str(work_dir) in TEMP_TRACKER:
+                shutil.rmtree(work_dir, onexc=_remove_readonly_and_retry)
+                TEMP_TRACKER.remove(str(work_dir))
+            show_themed_error(self.root, "IDE FAILED", str(error))
+            return
+
+        self.ide_sessions[process.pid] = {
+            "process": process,
+            "work_dir": work_dir,
+        }
+        self._schedule_terminal_poll()
+
+    def open_ide(self):
+        working_directory = str(Path.cwd())
+        try:
+            subprocess.Popen(
+                tool_command("ide", working_directory),
+                cwd=working_directory,
+            )
+        except OSError as error:
+            show_themed_error(self.root, "IDE FAILED", str(error))
 
     def _schedule_terminal_poll(self):
         if not self._terminal_poll_scheduled:
@@ -807,13 +925,19 @@ class VaultBrowser:
 
     def _poll_terminal_sessions(self):
         self._terminal_poll_scheduled = False
-        for process_id, session in list(self.terminal_sessions.items()):
+        self._poll_workspace_sessions(self.terminal_sessions, "TERMINAL")
+        self._poll_workspace_sessions(self.ide_sessions, "IDE")
+        if self.terminal_sessions or self.ide_sessions:
+            self._schedule_terminal_poll()
+
+    def _poll_workspace_sessions(self, sessions, name):
+        for process_id, session in list(sessions.items()):
             process = session["process"]
             return_code = process.poll()
             if return_code is None:
                 continue
 
-            self.terminal_sessions.pop(process_id, None)
+            sessions.pop(process_id, None)
             work_dir = session["work_dir"]
             try:
                 self._sync_terminal_workspace(work_dir)
@@ -822,7 +946,7 @@ class VaultBrowser:
                     TEMP_TRACKER.remove(str(work_dir))
                 show_themed_error(
                     self.root,
-                    "TERMINAL SYNC ERROR",
+                    f"{name} SYNC ERROR",
                     f"{error}\nRecovery copy kept at:\n{work_dir}",
                 )
                 continue
@@ -830,8 +954,8 @@ class VaultBrowser:
             if return_code:
                 show_themed_error(
                     self.root,
-                    "TERMINAL EXITED",
-                    f"The terminal exited with code {return_code}.",
+                    f"{name} EXITED",
+                    f"The {name.lower()} exited with code {return_code}.",
                 )
             try:
                 shutil.rmtree(work_dir, onexc=_remove_readonly_and_retry)
@@ -840,9 +964,6 @@ class VaultBrowser:
             else:
                 if str(work_dir) in TEMP_TRACKER:
                     TEMP_TRACKER.remove(str(work_dir))
-
-        if self.terminal_sessions:
-            self._schedule_terminal_poll()
 
     def refresh_view(self):
         for item in self.tree.get_children():
@@ -928,19 +1049,19 @@ class VaultBrowser:
             f.write(ensure_binary(meta["data"]))
 
         if ext in VIDEO_EXTENSIONS:
-            proc = subprocess.Popen([sys.executable, str(TOOLS_DIR / "Video_player.py"), temp_path])
+            proc = subprocess.Popen(tool_command("video_player", temp_path))
             self.active_procs[temp_path] = proc
             TEMP_TRACKER.append(temp_path)
             return
 
         if ext in AUDIO_EXTENSIONS:
-            proc = subprocess.Popen([sys.executable, str(TOOLS_DIR / "Audio_player.py"), temp_path])
+            proc = subprocess.Popen(tool_command("audio_player", temp_path))
             self.active_procs[temp_path] = proc
             TEMP_TRACKER.append(temp_path)
             return
 
         if ext in IMAGE_EXTENSIONS:
-            proc = subprocess.Popen([sys.executable, str(TOOLS_DIR / "Picture_viewer.py"), temp_path])
+            proc = subprocess.Popen(tool_command("picture_viewer", temp_path))
             self.active_procs[temp_path] = proc
             TEMP_TRACKER.append(temp_path)
             return
@@ -977,7 +1098,7 @@ class VaultBrowser:
             with open(temp_path, "wb") as file:
                 file.write(meta["data"])
             process = subprocess.Popen(
-                [sys.executable, str(TOOLS_DIR / "Text_editor.py"), temp_path]
+                tool_command("text_editor", temp_path)
             )
         except OSError as error:
             show_themed_error(self.root, "EDITOR FAILED", str(error))
@@ -1135,6 +1256,87 @@ class VaultBrowser:
                 self.entries.pop(child_key, None)
         self.refresh_view()
 
+    def rename_selected(self):
+        selection = self.tree.selection()
+        if len(selection) != 1:
+            return
+        if self.terminal_sessions or self.ide_sessions:
+            show_themed_error(
+                self.root,
+                "WORKSPACE OPEN",
+                "Close the current terminal or IDE before renaming vault items.",
+            )
+            return
+
+        source = selection[0]
+        if source not in self.entries:
+            return
+        old_name = source.rsplit("/", 1)[-1]
+        new_name = sd.askstring(
+            "Rename Item",
+            "Enter a new name:",
+            initialvalue=old_name,
+            parent=self.root,
+        )
+        if new_name is None:
+            return
+        new_name = new_name.strip()
+        if (
+            not new_name
+            or new_name in {".", ".."}
+            or any(character in new_name for character in '<>:"/\\|?*')
+            or any(ord(character) < 32 for character in new_name)
+        ):
+            show_themed_error(
+                self.root,
+                "INVALID NAME",
+                "Use a non-empty name without path separators or reserved characters.",
+            )
+            return
+
+        parent = source.rpartition("/")[0]
+        destination = f"{parent}/{new_name}".strip("/")
+        source_prefix = source.rstrip("/") + "/"
+        moving_paths = {
+            path
+            for path in self.entries
+            if path == source or path.startswith(source_prefix)
+        }
+        path_map = {
+            path: destination + path[len(source):]
+            for path in moving_paths
+        }
+        external_paths = set(self.entries) - moving_paths
+        for target in path_map.values():
+            target_folded = target.casefold()
+            for existing in external_paths:
+                existing_folded = existing.casefold()
+                if (
+                    existing_folded == target_folded
+                    or existing_folded.startswith(target_folded + "/")
+                    or (
+                        target_folded.startswith(existing_folded + "/")
+                        and not self.entries[existing]["is_dir"]
+                    )
+                ):
+                    show_themed_error(
+                        self.root,
+                        "NAME ALREADY EXISTS",
+                        f"An item already occupies this path:\n{target}",
+                    )
+                    return
+
+        for old_path, new_path in path_map.items():
+            self.entries[new_path] = self.entries.pop(old_path)
+        for temp_path, open_path in self.editor_sessions.items():
+            if open_path in path_map:
+                self.editor_sessions[temp_path] = path_map[open_path]
+
+        self.clipboard = None
+        self.refresh_view()
+        if self.tree.exists(destination):
+            self.tree.selection_set(destination)
+
     def extract_selected(self):
         sel = self.tree.selection()
         if not sel:
@@ -1184,5 +1386,6 @@ class VaultBrowser:
 
 
 if __name__ == "__main__":
-    app = VaultBrowser()
-    app.run()
+    if not run_bundled_tool():
+        app = VaultBrowser()
+        app.run()
