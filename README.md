@@ -114,6 +114,7 @@ Universal_Vault/
 ├── README.md         # Project documentation, features, and setup instructions
 └── main.py           # Main application entry point (Universal Vault Archive Manager)
 
+```
 ---
 
 ## Preview
