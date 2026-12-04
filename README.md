@@ -107,16 +107,12 @@ python main.py
 ## Project Layout
 
 ```text
-Tools/
-  Audio_player.py
-  Picture_viewer.py
-  Terminal.py
-  Text_editor.py
-  Video_player.py
-
-Main.py
-
-```
+Universal_Vault/
+├── Tools/            # Built-in media viewers, text editor, and shell terminal modules
+├── readme-assets/    # Preview screenshots and visual assets for documentation
+├── .gitignore        # Git ignore rules for temporary and local files
+├── README.md         # Project documentation, features, and setup instructions
+└── main.py           # Main application entry point (Universal Vault Archive Manager)
 
 ---
 
