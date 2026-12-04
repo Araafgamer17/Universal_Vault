@@ -1,11 +1,11 @@
-# Made by Araaf (Fixed & Cleaned - PySide6 Video_player Subprocess + Right-Click Delete)
+# Made by Araaf
 
 import atexit
-import base64
 import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,6 +23,21 @@ TEMP_TRACKER = []
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".webm"}
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".wma", ".opus"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".ico"}
+TEXT_EXTENSIONS = {
+    ".txt", ".md", ".py", ".json", ".csv", ".log", ".xml", ".html", ".htm",
+    ".css", ".js", ".ts", ".yaml", ".yml", ".ini", ".toml", ".rst", ".sql",
+    ".sh", ".bat", ".ps1", ".c", ".h", ".cpp", ".java",
+}
+
+
+def _remove_readonly_and_retry(function, path, error):
+    if not isinstance(error, PermissionError):
+        raise error
+    try:
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+        function(path)
+    except OSError as retry_error:
+        raise retry_error from error
 
 
 def cleanup_all_temps(*args):
@@ -31,7 +46,7 @@ def cleanup_all_temps(*args):
         try:
             if os.path.exists(path):
                 if os.path.isdir(path):
-                    shutil.rmtree(path, ignore_errors=True)
+                    shutil.rmtree(path, onexc=_remove_readonly_and_retry)
                 else:
                     os.remove(path)
         except OSError:
@@ -48,31 +63,12 @@ signal.signal(signal.SIGINT, cleanup_all_temps)
 
 
 def ensure_binary(data):
-    """Shields binary files from corruption and decodes base64 Vault entries when needed."""
+    """Return file data as bytes without interpreting or transforming its contents."""
     if not data:
         return b""
     if isinstance(data, str):
-        data = data.encode("utf-8", errors="ignore")
-
-    binary_headers = (
-        b"ftyp",
-        b"\xff\xd8",
-        b"\x89PNG",
-        b"GIF8",
-        b"BM",
-        b"PK",
-        b"\x00\x00\x00",
-        b"\x1aE\xdf\xa3",
-        b"ID3",
-    )
-    if any(data.startswith(h) for h in binary_headers):
-        return data
-
-    try:
-        candidate = data.strip().strip(b'"').strip(b"'")
-        return base64.b64decode(candidate, validate=True)
-    except Exception:
-        return data
+        return data.encode("utf-8")
+    return bytes(data)
 
 
 def smart_decode(file_path):
@@ -92,6 +88,25 @@ def get_temp_path(ext):
     temp_file = os.path.join(tempfile.gettempdir(), f"{uuid.uuid4()}{ext}")
     TEMP_TRACKER.append(temp_file)
     return temp_file
+
+
+def terminal_path(root: Path, relative_path: str) -> Path:
+    parts = relative_path.split("/")
+    if (
+        not relative_path
+        or relative_path.startswith("/")
+        or "\\" in relative_path
+        or any(part in ("", ".", "..") or ":" in part for part in parts)
+    ):
+        raise ValueError(f"Unsafe vault path cannot be opened in a terminal: {relative_path}")
+    target = root.joinpath(*parts)
+    try:
+        target.resolve().relative_to(root.resolve())
+    except ValueError as error:
+        raise ValueError(
+            f"Vault path resolves outside the terminal folder: {relative_path}"
+        ) from error
+    return target
 
 
 def show_themed_error(parent, title, message):
@@ -239,6 +254,7 @@ class VaultResizer:
 class VaultBrowser:
     def __init__(self, vault_path=None, raw_data=None):
         self.root = TkinterDnD.Tk()
+        self.root.protocol("WM_DELETE_WINDOW", self.request_close)
         self.root.title("Universal Vault Archive Manager")
         self.root.geometry("850x500")
         self.root.configure(bg="#000000")
@@ -247,6 +263,10 @@ class VaultBrowser:
         self.vault_path = vault_path
         self.raw = raw_data
         self.active_procs = {}
+        self.editor_sessions = {}
+        self._editor_poll_scheduled = False
+        self.terminal_sessions = {}
+        self._terminal_poll_scheduled = False
         self.clipboard = None
         self._drag_x = 0
         self._drag_y = 0
@@ -283,7 +303,7 @@ class VaultBrowser:
             cursor="hand2",
         )
         exit_btn.pack(side="right", padx=10)
-        exit_btn.bind("<Button-1>", lambda e: self.root.destroy())
+        exit_btn.bind("<Button-1>", lambda e: self.request_close())
 
         self.help_btn = tk.Button(
             self.header,
@@ -413,7 +433,7 @@ class VaultBrowser:
             font=("Consolas", 10),
         )
         self.address_bar.pack(side="left", fill="x", expand=True, padx=5)
-        self.address_bar.bind("<Return>", lambda e: self.navigate_to(self.address_var.get()))
+        self.address_bar.bind("<Return>", self.submit_address)
 
         self.tree = ttk.Treeview(
             self.root,
@@ -434,6 +454,7 @@ class VaultBrowser:
         self.tree.bind("<Double-1>", lambda e: self.run_selected_ctx())
         self.tree.bind("<Button-3>", self.show_context_menu)
 
+        self.context_actions = {}
         self.context_menu = tk.Menu(
             self.root,
             tearoff=0,
@@ -443,9 +464,8 @@ class VaultBrowser:
             activeforeground="black",
             font=("Consolas", 10),
         )
-        self.context_menu.add_command(label=" RUN / OPEN", command=self.run_selected_ctx)
-        self.context_menu.add_command(label=" IMPORT FILE...", command=self.import_external_file)
-        self.context_menu.add_command(label=" REFRESH VIEW", command=self.refresh_view)
+        self.context_menu.add_command(label=" OPEN", command=self.run_selected_ctx)
+        self.context_actions["open"] = self.context_menu.index("end")
         self.context_menu.add_separator()
 
         self.new_submenu = tk.Menu(
@@ -457,11 +477,17 @@ class VaultBrowser:
             activeforeground="black",
             font=("Consolas", 10),
         )
-        self.new_submenu.add_command(label="Folder", command=self.add_folder)
+        self.new_submenu.add_command(label="New folder...", command=self.add_folder)
         self.new_submenu.add_command(
-            label="Text Document (.txt)", command=lambda: self.create_new_doc(".txt")
+            label="New text document...", command=lambda: self.create_new_doc(".txt")
         )
-        self.context_menu.add_cascade(label="> NEW", menu=self.new_submenu)
+        self.context_menu.add_cascade(label="NEW", menu=self.new_submenu)
+        self.context_menu.add_command(
+            label=" IMPORT FILE...", command=self.import_external_file
+        )
+        self.context_actions["import"] = self.context_menu.index("end")
+        self.context_menu.add_command(label=" REFRESH", command=self.refresh_view)
+        self.context_actions["refresh"] = self.context_menu.index("end")
         self.context_menu.add_separator()
 
         self.org_submenu = tk.Menu(
@@ -473,37 +499,113 @@ class VaultBrowser:
             activeforeground="#000000",
             font=("Consolas", 9),
         )
-        self.org_submenu.add_command(label=" COPY DATA", command=lambda: self.copy_entry(move=False))
-        self.org_submenu.add_command(label=" CUT DATA", command=lambda: self.copy_entry(move=True))
-        self.org_submenu.add_command(label=" PASTE DATA", command=self.paste_entry)
-        self.context_menu.add_cascade(label="> MANAGE DATA", menu=self.org_submenu)
-
-        self.encoding_menu = tk.Menu(
-            self.context_menu,
-            tearoff=0,
-            bg="#0a0a0a",
-            fg="#00FF41",
-            activebackground="#00FF41",
-            activeforeground="#000000",
-            font=("Consolas", 9),
+        self.clipboard_actions = {}
+        self.org_submenu.add_command(
+            label="COPY", command=lambda: self.copy_entry(move=False)
         )
-        self.encoding_menu.add_command(
-            label=" Base64 ENCODE", command=self.base64_encode_entry
+        self.clipboard_actions["copy"] = self.org_submenu.index("end")
+        self.org_submenu.add_command(
+            label="CUT", command=lambda: self.copy_entry(move=True)
         )
-        self.encoding_menu.add_command(
-            label=" Base64 DECODE", command=self.base64_decode_entry
-        )
-        self.context_menu.add_cascade(label="> ENCODING", menu=self.encoding_menu)
+        self.clipboard_actions["cut"] = self.org_submenu.index("end")
+        self.org_submenu.add_command(label="PASTE", command=self.paste_entry)
+        self.clipboard_actions["paste"] = self.org_submenu.index("end")
+        self.context_menu.add_cascade(label="MANAGE DATA", menu=self.org_submenu)
+        self.context_actions["manage"] = self.context_menu.index("end")
         self.context_menu.add_separator()
-        self.context_menu.add_command(label=" DELETE", command=self.delete_selected)
+        self.context_menu.add_command(label=" EXTRACT SELECTED", command=self.extract_selected)
+        self.context_actions["extract"] = self.context_menu.index("end")
+        self.context_menu.add_command(label=" DELETE SELECTED", command=self.delete_selected)
+        self.context_actions["delete"] = self.context_menu.index("end")
         self.context_menu.add_separator()
         self.context_menu.add_command(label=" PROPERTIES", command=self.show_properties)
+        self.context_actions["properties"] = self.context_menu.index("end")
 
     def show_context_menu(self, event):
         row = self.tree.identify_row(event.y)
         if row and row not in self.tree.selection():
             self.tree.selection_set(row)
+        elif not row:
+            self.tree.selection_remove(*self.tree.selection())
+        self._update_context_menu()
         self.context_menu.post(event.x_root, event.y_root)
+
+    def _context_directory(self):
+        selection = self.tree.selection()
+        if len(selection) == 1:
+            meta = self.entries.get(selection[0])
+            if meta and meta["is_dir"]:
+                return selection[0]
+        return self.current_dir
+
+    def _update_context_menu(self):
+        selection = self.tree.selection()
+        selected_meta = self.entries.get(selection[0]) if len(selection) == 1 else None
+        open_label = " OPEN"
+        if selected_meta:
+            if selected_meta["is_dir"]:
+                open_label = " OPEN FOLDER"
+            else:
+                ext = os.path.splitext(selection[0])[1].lower()
+                if ext in TEXT_EXTENSIONS:
+                    open_label = " EDIT TEXT"
+                elif ext in VIDEO_EXTENSIONS or ext in AUDIO_EXTENSIONS:
+                    open_label = " PLAY MEDIA"
+                elif ext in IMAGE_EXTENSIONS:
+                    open_label = " VIEW IMAGE"
+                else:
+                    open_label = " OPEN FILE"
+        elif len(selection) > 1:
+            open_label = " OPEN (SELECT ONE)"
+
+        self.context_menu.entryconfigure(
+            self.context_actions["open"],
+            label=open_label,
+            state="normal" if len(selection) == 1 else "disabled",
+        )
+        self.context_menu.entryconfigure(
+            self.context_actions["extract"],
+            state=(
+                "normal"
+                if any(
+                    path in self.entries and not self.entries[path]["is_dir"]
+                    for path in selection
+                )
+                else "disabled"
+            ),
+        )
+        self.context_menu.entryconfigure(
+            self.context_actions["delete"],
+            state="normal" if selection else "disabled",
+        )
+        self.context_menu.entryconfigure(
+            self.context_actions["properties"],
+            state="normal" if len(selection) <= 1 else "disabled",
+        )
+
+        can_copy = len(selection) == 1 and selected_meta is not None
+        destination = self._context_directory()
+        paste_path = f"{destination}/{self.clipboard['name']}".strip("/") if self.clipboard else ""
+        can_paste = bool(self.clipboard and paste_path != self.clipboard["source"])
+        if self.clipboard and self.clipboard["meta"]["is_dir"]:
+            source_prefix = self.clipboard["source"].rstrip("/") + "/"
+            can_paste = can_paste and not paste_path.startswith(source_prefix)
+        self.org_submenu.entryconfigure(
+            self.clipboard_actions["copy"],
+            state="normal" if can_copy else "disabled",
+        )
+        self.org_submenu.entryconfigure(
+            self.clipboard_actions["cut"],
+            state="normal" if can_copy else "disabled",
+        )
+        self.org_submenu.entryconfigure(
+            self.clipboard_actions["paste"],
+            state="normal" if can_paste else "disabled",
+        )
+        self.context_menu.entryconfigure(
+            self.context_actions["manage"],
+            state="normal" if can_copy or self.clipboard else "disabled",
+        )
 
     def _rel_path(self, name: str) -> str:
         return f"{self.current_dir}/{name}".strip("/")
@@ -587,6 +689,161 @@ class VaultBrowser:
                     self.current_dir = rel
         self.refresh_view()
 
+    def submit_address(self, event=None):
+        target = self.address_var.get().strip()
+        if target.casefold() == "cmd":
+            self.open_terminal()
+        else:
+            self.navigate_to(target)
+        return "break"
+
+    def request_close(self):
+        if self.terminal_sessions:
+            messagebox.showwarning(
+                "Terminal Still Open",
+                "Exit the terminal first so its file changes can be saved to the vault.",
+                parent=self.root,
+            )
+            return
+        self.root.destroy()
+
+    def _create_terminal_workspace(self):
+        work_dir = Path(tempfile.mkdtemp(prefix="universal-vault-terminal-"))
+        TEMP_TRACKER.append(str(work_dir))
+        try:
+            for rel_path, meta in self.entries.items():
+                target = terminal_path(work_dir, rel_path)
+                if meta["is_dir"]:
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(bytes(meta["data"]))
+        except (OSError, ValueError):
+            shutil.rmtree(work_dir, onexc=_remove_readonly_and_retry)
+            TEMP_TRACKER.remove(str(work_dir))
+            raise
+        return work_dir
+
+    def open_terminal(self):
+        if self.terminal_sessions:
+            show_themed_error(
+                self.root, "TERMINAL OPEN", "Close the current terminal before opening another."
+            )
+            return
+
+        try:
+            work_dir = self._create_terminal_workspace()
+            working_dir = terminal_path(work_dir, self.current_dir) if self.current_dir else work_dir
+            working_dir.mkdir(parents=True, exist_ok=True)
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "terminal.py"),
+                    str(working_dir),
+                    str(work_dir),
+                    self.current_dir.replace("/", "\\") or "Vault",
+                ],
+                cwd=str(working_dir),
+            )
+        except (OSError, ValueError) as error:
+            if "work_dir" in locals() and str(work_dir) in TEMP_TRACKER:
+                shutil.rmtree(work_dir, onexc=_remove_readonly_and_retry)
+                TEMP_TRACKER.remove(str(work_dir))
+            show_themed_error(self.root, "TERMINAL FAILED", str(error))
+            return
+
+        self.terminal_sessions[process.pid] = {
+            "process": process,
+            "work_dir": work_dir,
+        }
+        self._schedule_terminal_poll()
+
+    def _schedule_terminal_poll(self):
+        if not self._terminal_poll_scheduled:
+            self._terminal_poll_scheduled = True
+            self.root.after(500, self._poll_terminal_sessions)
+
+    def _sync_terminal_workspace(self, work_dir: Path):
+        if not work_dir.is_dir():
+            raise FileNotFoundError(f"Terminal folder no longer exists: {work_dir}")
+
+        updated_entries = {}
+
+        def raise_walk_error(error):
+            raise error
+
+        for current_path, directories, filenames in os.walk(
+            work_dir, topdown=True, followlinks=False, onerror=raise_walk_error
+        ):
+            current = Path(current_path)
+            directories.sort()
+            filenames.sort()
+
+            for name in list(directories):
+                directory_path = current / name
+                if directory_path.is_symlink():
+                    raise ValueError(f"Cannot sync symbolic link: {directory_path}")
+                relative_path = directory_path.relative_to(work_dir).as_posix()
+                terminal_path(work_dir, relative_path)
+                updated_entries[relative_path] = {
+                    "is_dir": True,
+                    "data": b"",
+                }
+
+            for name in filenames:
+                file_path = current / name
+                if file_path.is_symlink():
+                    raise ValueError(f"Cannot sync symbolic link: {file_path}")
+                relative_path = file_path.relative_to(work_dir).as_posix()
+                terminal_path(work_dir, relative_path)
+                updated_entries[relative_path] = {
+                    "is_dir": False,
+                    "data": file_path.read_bytes(),
+                }
+
+        self.entries.clear()
+        self.entries.update(updated_entries)
+        self.refresh_view()
+
+    def _poll_terminal_sessions(self):
+        self._terminal_poll_scheduled = False
+        for process_id, session in list(self.terminal_sessions.items()):
+            process = session["process"]
+            return_code = process.poll()
+            if return_code is None:
+                continue
+
+            self.terminal_sessions.pop(process_id, None)
+            work_dir = session["work_dir"]
+            try:
+                self._sync_terminal_workspace(work_dir)
+            except (OSError, ValueError) as error:
+                if str(work_dir) in TEMP_TRACKER:
+                    TEMP_TRACKER.remove(str(work_dir))
+                show_themed_error(
+                    self.root,
+                    "TERMINAL SYNC ERROR",
+                    f"{error}\nRecovery copy kept at:\n{work_dir}",
+                )
+                continue
+
+            if return_code:
+                show_themed_error(
+                    self.root,
+                    "TERMINAL EXITED",
+                    f"The terminal exited with code {return_code}.",
+                )
+            try:
+                shutil.rmtree(work_dir, onexc=_remove_readonly_and_retry)
+            except OSError as error:
+                show_themed_error(self.root, "TEMP CLEANUP ERROR", str(error))
+            else:
+                if str(work_dir) in TEMP_TRACKER:
+                    TEMP_TRACKER.remove(str(work_dir))
+
+        if self.terminal_sessions:
+            self._schedule_terminal_poll()
+
     def refresh_view(self):
         for item in self.tree.get_children():
             self.tree.delete(item)
@@ -662,6 +919,10 @@ class VaultBrowser:
             return
 
         ext = os.path.splitext(rel_path)[1].lower()
+        if ext in TEXT_EXTENSIONS:
+            self.edit_text_entry(rel_path)
+            return
+
         temp_path = get_temp_path(ext or ".bin")
         with open(temp_path, "wb") as f:
             f.write(ensure_binary(meta["data"]))
@@ -694,6 +955,87 @@ class VaultBrowser:
         except Exception as e:
             show_themed_error(self.root, "OPEN FAILED", str(e))
 
+    def edit_selected_text(self):
+        selection = self.tree.selection()
+        if not selection:
+            return
+        rel_path = selection[0]
+        if os.path.splitext(rel_path)[1].lower() not in TEXT_EXTENSIONS:
+            show_themed_error(
+                self.root, "NOT A TEXT FILE", "Select a supported text file to edit."
+            )
+            return
+        self.edit_text_entry(rel_path)
+
+    def edit_text_entry(self, rel_path: str):
+        meta = self.entries.get(rel_path)
+        if not meta or meta["is_dir"]:
+            return
+
+        temp_path = get_temp_path(os.path.splitext(rel_path)[1] or ".txt")
+        try:
+            with open(temp_path, "wb") as file:
+                file.write(meta["data"])
+            process = subprocess.Popen(
+                [sys.executable, str(TOOLS_DIR / "Text_editor.py"), temp_path]
+            )
+        except OSError as error:
+            show_themed_error(self.root, "EDITOR FAILED", str(error))
+            return
+
+        self.active_procs[temp_path] = process
+        self.editor_sessions[temp_path] = rel_path
+        self._schedule_editor_poll()
+
+    def _schedule_editor_poll(self):
+        if not self._editor_poll_scheduled:
+            self._editor_poll_scheduled = True
+            self.root.after(500, self._poll_editor_sessions)
+
+    def _poll_editor_sessions(self):
+        self._editor_poll_scheduled = False
+        for temp_path, rel_path in list(self.editor_sessions.items()):
+            process = self.active_procs.get(temp_path)
+            if process is None:
+                self.editor_sessions.pop(temp_path, None)
+                show_themed_error(
+                    self.root, "EDITOR ERROR", "The text editor process could not be found."
+                )
+                continue
+            if process.poll() is None:
+                continue
+
+            self.editor_sessions.pop(temp_path, None)
+            self.active_procs.pop(temp_path, None)
+            if process.returncode:
+                show_themed_error(
+                    self.root,
+                    "EDITOR EXITED",
+                    f"The text editor exited with code {process.returncode}.",
+                )
+            try:
+                with open(temp_path, "rb") as file:
+                    updated_data = file.read()
+            except OSError as error:
+                show_themed_error(self.root, "EDITOR READ ERROR", str(error))
+            else:
+                meta = self.entries.get(rel_path)
+                if meta and not meta["is_dir"]:
+                    meta["data"] = updated_data
+                    self.refresh_view()
+
+            try:
+                os.remove(temp_path)
+                if temp_path in TEMP_TRACKER:
+                    TEMP_TRACKER.remove(temp_path)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                show_themed_error(self.root, "TEMP FILE CLEANUP ERROR", str(error))
+
+        if self.editor_sessions:
+            self._schedule_editor_poll()
+
     def import_external_file(self):
         paths = filedialog.askopenfilenames(title="Import Files into Vault")
         for p in paths:
@@ -705,7 +1047,7 @@ class VaultBrowser:
     def add_folder(self):
         name = sd.askstring("New Folder", "Enter folder name:", parent=self.root)
         if name:
-            rel = self._rel_path(name.strip("/"))
+            rel = f"{self._context_directory()}/{name.strip('/')}".strip("/")
             self.entries[rel] = {"is_dir": True, "data": b""}
             self.refresh_view()
 
@@ -713,12 +1055,12 @@ class VaultBrowser:
         name = sd.askstring("New Document", f"Enter file name ({ext}):", parent=self.root)
         if not name:
             return
-        if not name.endswith(ext):
+        if not name.lower().endswith(ext.lower()):
             name += ext
-        content = sd.askstring("Document Content", "Initial text:", parent=self.root) or ""
-        rel = self._rel_path(name)
-        self.entries[rel] = {"is_dir": False, "data": content.encode("utf-8")}
+        rel = f"{self._context_directory()}/{name}".strip("/")
+        self.entries[rel] = {"is_dir": False, "data": b""}
         self.refresh_view()
+        self.edit_text_entry(rel)
 
     def copy_entry(self, move: bool = False):
         sel = self.tree.selection()
@@ -728,29 +1070,63 @@ class VaultBrowser:
         meta = self.entries.get(rel_path)
         if not meta:
             return
+        prefix = f"{rel_path.rstrip('/')}/"
+        copied_entries = {
+            path: {"is_dir": entry["is_dir"], "data": bytes(entry["data"])}
+            for path, entry in self.entries.items()
+            if path == rel_path or path.startswith(prefix)
+        }
         self.clipboard = {
             "source": rel_path,
             "name": os.path.basename(rel_path),
             "meta": {"is_dir": meta["is_dir"], "data": bytes(meta["data"])},
+            "items": copied_entries,
             "move": move,
         }
 
     def paste_entry(self):
         if not self.clipboard:
             return
-        dest = self._rel_path(self.clipboard["name"])
-        self.entries[dest] = {
-            "is_dir": self.clipboard["meta"]["is_dir"],
-            "data": bytes(self.clipboard["meta"]["data"]),
-        }
-        if self.clipboard["move"] and self.clipboard["source"] != dest:
-            self.entries.pop(self.clipboard["source"], None)
+        dest_dir = self._context_directory()
+        dest = f"{dest_dir}/{self.clipboard['name']}".strip("/")
+        source = self.clipboard["source"]
+        if dest == source or (
+            self.clipboard["meta"]["is_dir"]
+            and dest.startswith(f"{source.rstrip('/')}/")
+        ):
+            return
+
+        source_prefix = source.rstrip("/")
+        targets = {}
+        for path, meta in self.clipboard["items"].items():
+            relative_path = path[len(source_prefix):].lstrip("/")
+            target = f"{dest}/{relative_path}".rstrip("/") if relative_path else dest
+            targets[target] = {"is_dir": meta["is_dir"], "data": bytes(meta["data"])}
+
+        collisions = [path for path in targets if path in self.entries]
+        if collisions and not messagebox.askyesno(
+            "Replace Items",
+            f"Replace {len(collisions)} existing item(s)?",
+            parent=self.root,
+        ):
+            return
+
+        self.entries.update(targets)
+        if self.clipboard["move"]:
+            for path in self.clipboard["items"]:
+                self.entries.pop(path, None)
             self.clipboard["move"] = False
         self.refresh_view()
 
     def delete_selected(self):
         sel = self.tree.selection()
         if not sel:
+            return
+        if not messagebox.askyesno(
+            "Delete Items",
+            f"Delete {len(sel)} selected item(s)?",
+            parent=self.root,
+        ):
             return
         for rel_path in sel:
             self.entries.pop(rel_path, None)
@@ -763,40 +1139,23 @@ class VaultBrowser:
         sel = self.tree.selection()
         if not sel:
             return
+        files = [
+            (rel_path, self.entries[rel_path])
+            for rel_path in sel
+            if rel_path in self.entries and not self.entries[rel_path]["is_dir"]
+        ]
+        if not files:
+            return
         out_dir = filedialog.askdirectory(title="Extract To Folder")
         if not out_dir:
             return
-        for rel_path in sel:
-            meta = self.entries.get(rel_path)
-            if not meta or meta["is_dir"]:
-                continue
+        for rel_path, meta in files:
             target = os.path.join(out_dir, os.path.basename(rel_path))
             with open(target, "wb") as f:
                 f.write(ensure_binary(meta["data"]))
-        messagebox.showinfo("Extracted", f"Extracted {len(sel)} item(s) to:\n{out_dir}")
-
-    def base64_encode_entry(self):
-        sel = self.tree.selection()
-        if not sel:
-            return
-        for rel_path in sel:
-            meta = self.entries.get(rel_path)
-            if meta and not meta["is_dir"]:
-                meta["data"] = base64.b64encode(meta["data"])
-        self.refresh_view()
-
-    def base64_decode_entry(self):
-        sel = self.tree.selection()
-        if not sel:
-            return
-        for rel_path in sel:
-            meta = self.entries.get(rel_path)
-            if meta and not meta["is_dir"]:
-                try:
-                    meta["data"] = base64.b64decode(meta["data"].strip(), validate=True)
-                except Exception as e:
-                    show_themed_error(self.root, "DECODE ERROR", str(e))
-        self.refresh_view()
+        messagebox.showinfo(
+            "Extracted", f"Extracted {len(files)} item(s) to:\n{out_dir}"
+        )
 
     def show_properties(self):
         sel = self.tree.selection()
@@ -813,9 +1172,10 @@ class VaultBrowser:
     def show_help(self):
         messagebox.showinfo(
             "Universal Vault Help",
-            "• Double-click folders to enter, pictures to view, audio or video files to play, or files to open.\n"
+            "• Double-click folders to enter, media files to play, and text files to edit.\n"
             "• Drag & drop files or ZIP archives onto the window.\n"
-            "• Right-click items for New, Manage Data, Encoding, Delete, and Properties.\n"
+            "• Right-click items for context-aware open, edit, copy, move, extract, and delete actions.\n"
+            "• Type cmd in the address bar to open a terminal in the current vault folder.\n"
             "• Press F11 for fullscreen.",
         )
 
