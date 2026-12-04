@@ -29,7 +29,7 @@
 ## Supported Media & Text Formats
 
 | Category | Supported Extensions |
-| :--- | :--- |
+| --- | --- |
 | **Video** | `.mp4` `.avi` `.mkv` `.mov` `.wmv` `.flv` `.webm` |
 | **Audio** | `.mp3` `.wav` `.ogg` `.flac` `.m4a` `.aac` `.wma` `.opus` |
 | **Images** | `.png` `.jpg` `.jpeg` `.gif` `.bmp` `.webp` `.tif` `.tiff` `.ico` |
@@ -119,25 +119,13 @@ Tools/
 
 ---
 
-## Preview
+## Preview Links
 
-### [Main Vault Browser](https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview.png)
-<a href="https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview.png">
-  <img width="852" alt="Universal Vault main window" src="https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview.png" />
-</a>
-
-### Additional Views & Built-In Tools
-
-| [Preview 2](https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview2.png) | [Preview 3](https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview3.png) |
-| :---: | :---: |
-| <a href="https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview2.png"><img alt="Universal Vault Preview 2" src="https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview2.png" /></a> | <a href="https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview3.png"><img alt="Universal Vault Preview 3" src="https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview3.png" /></a> |
-
-| [Preview 4](https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview4.png) | [Preview 5](https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview5.png) |
-| :---: | :---: |
-| <a href="https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview4.png"><img alt="Universal Vault Preview 4" src="https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview4.png" /></a> | <a href="https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview5.png"><img alt="Universal Vault Preview 5" src="https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview5.png" /></a> |
-
-| [Preview 6](https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview6.png) |
-| :---: |
-| <a href="https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview6.png"><img alt="Universal Vault Preview 6" src="https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview6.png" /></a> |
+* [Main Vault Browser](https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/Preview.png)
+* [Preview 2](https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/preview2.png)
+* [Preview 3](https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/preview3.png)
+* [Preview 4](https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/preview4.png)
+* [Preview 5](https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/preview5.png)
+* [Preview 6](https://raw.githubusercontent.com/Araafgamer17/Universal_Vault/refs/heads/main/readme-assets/preview6.png)
 
 ---
