@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizeGrip,
     QSlider,
     QVBoxLayout,
     QWidget,
@@ -84,6 +85,7 @@ class VideoPlayer(QWidget):
         self.setWindowTitle("Universal Vault Media Player")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.resize(900, 560)
+        self.setMinimumSize(600, 360)
         self.setAcceptDrops(True)
 
         self._drag_pos = None
@@ -250,6 +252,7 @@ class VideoPlayer(QWidget):
         self.mute_btn = QPushButton("VOL")
         self.mute_btn.clicked.connect(self.toggle_mute)
         controls_layout.addWidget(self.mute_btn)
+        controls_layout.addWidget(QSizeGrip(self))
 
         root_layout.addWidget(controls_panel)
 

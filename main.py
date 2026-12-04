@@ -21,6 +21,8 @@ TOOLS_DIR = BASE_DIR / "Tools"
 
 TEMP_TRACKER = []
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".webm"}
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".wma", ".opus"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".ico"}
 
 
 def cleanup_all_temps(*args):
@@ -670,6 +672,18 @@ class VaultBrowser:
             TEMP_TRACKER.append(temp_path)
             return
 
+        if ext in AUDIO_EXTENSIONS:
+            proc = subprocess.Popen([sys.executable, str(TOOLS_DIR / "Audio_player.py"), temp_path])
+            self.active_procs[temp_path] = proc
+            TEMP_TRACKER.append(temp_path)
+            return
+
+        if ext in IMAGE_EXTENSIONS:
+            proc = subprocess.Popen([sys.executable, str(TOOLS_DIR / "Picture_viewer.py"), temp_path])
+            self.active_procs[temp_path] = proc
+            TEMP_TRACKER.append(temp_path)
+            return
+
         try:
             if sys.platform == "win32":
                 os.startfile(temp_path)
@@ -799,7 +813,7 @@ class VaultBrowser:
     def show_help(self):
         messagebox.showinfo(
             "Universal Vault Help",
-            "• Double-click folders to enter, videos to play, or files to open.\n"
+            "• Double-click folders to enter, pictures to view, audio or video files to play, or files to open.\n"
             "• Drag & drop files or ZIP archives onto the window.\n"
             "• Right-click items for New, Manage Data, Encoding, Delete, and Properties.\n"
             "• Press F11 for fullscreen.",
