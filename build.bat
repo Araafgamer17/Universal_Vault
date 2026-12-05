@@ -6,7 +6,7 @@ python -m PyInstaller --clean --noconfirm "Universal Vault.spec"
 if errorlevel 1 goto build_failed
 
 echo.
-echo Build succeeded: "%~dp0dist\UniversalVaultv1.80.exe"
+echo Build succeeded: "%~dp0dist\UniversalVaultv1.90.exe"
 popd
 exit /b 0
 

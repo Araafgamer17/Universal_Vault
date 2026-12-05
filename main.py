@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog as sd, ttk
 import uuid
@@ -22,6 +23,7 @@ TOOLS_DIR = BASE_DIR / "Tools"
 TOOL_MODULES = {
     "terminal": ("Tools.Terminal", "Terminal.py"),
     "ide": ("Tools.IDE", "IDE.py"),
+    "paint": ("Tools.Paint", "Paint.py"),
     "audio_player": ("Tools.Audio_player", "Audio_player.py"),
     "picture_viewer": ("Tools.Picture_viewer", "Picture_viewer.py"),
     "text_editor": ("Tools.Text_editor", "Text_editor.py"),
@@ -32,6 +34,7 @@ TEMP_TRACKER = []
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".webm"}
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".wma", ".opus"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".ico"}
+VAULT_ROOT_IID = "__universal_vault_root__"
 TEXT_EXTENSIONS = {
     ".txt", ".md", ".py", ".pyi", ".pyw", ".json", ".csv", ".log", ".xml",
     ".html", ".htm", ".css", ".js", ".jsx", ".ts", ".tsx", ".yaml", ".yml",
@@ -291,16 +294,20 @@ class VaultBrowser:
     def __init__(self, vault_path=None, raw_data=None):
         self.root = TkinterDnD.Tk()
         self.root.protocol("WM_DELETE_WINDOW", self.request_close)
-        self.root.title("Universal Vault Archive Manager")
+        self.root.title("Universal Vault File Explorer")
         self.root.geometry("850x500")
         self.root.configure(bg="#000000")
 
         self.current_dir = ""
+        self.view_mode = "vault" if vault_path or raw_data else "filesystem"
+        self.current_fs_path = None
         self.vault_path = vault_path
         self.raw = raw_data
         self.active_procs = {}
         self.editor_sessions = {}
         self._editor_poll_scheduled = False
+        self.image_edit_sessions = {}
+        self._image_edit_poll_scheduled = False
         self.terminal_sessions = {}
         self.ide_sessions = {}
         self._terminal_poll_scheduled = False
@@ -324,7 +331,7 @@ class VaultBrowser:
 
         self.title_label = tk.Label(
             self.header,
-            text=" 📂 Universal Vault Archive Manager",
+            text=" 📂 Universal Vault File Explorer",
             bg="#0a0a0a",
             fg="#00FF41",
             font=("Consolas", 10),
@@ -441,12 +448,22 @@ class VaultBrowser:
         tk.Button(toolbar, text="OPEN IDE", **btn_params, command=self.open_ide).pack(
             side="left", padx=1
         )
+        tk.Button(
+            toolbar,
+            text="THIS PC",
+            **btn_params,
+            command=lambda: self.navigate_to("This PC"),
+        ).pack(side="left", padx=1)
         tk.Button(toolbar, text="SELECT ALL", **btn_params, command=self.toggle_all).pack(
             side="left", padx=1
         )
-        tk.Button(toolbar, text="EXTRACT", **btn_params, command=self.extract_selected).pack(
-            side="left", padx=1
+        self.extract_button = tk.Button(
+            toolbar,
+            text="EXTRACT",
+            **btn_params,
+            command=self.extract_selected,
         )
+        self.extract_button.pack(side="left", padx=1)
         tk.Button(toolbar, text="UP", **btn_params, command=lambda: self.navigate_to("..")).pack(
             side="left", padx=1
         )
@@ -485,6 +502,9 @@ class VaultBrowser:
         self.tree.heading("size", text="SIZE", anchor="e")
         self.tree.heading("packed", text="PACKED", anchor="e")
         self.tree.heading("type", text="TYPE", anchor="w")
+        self.tree.column("size", width=100, anchor="e")
+        self.tree.column("packed", width=100, anchor="e")
+        self.tree.column("type", width=150, anchor="w")
         self.tree.column("#0", width=380)
         self.tree.column("size", width=100, anchor="e")
         self.tree.column("packed", width=100, anchor="e")
@@ -507,6 +527,10 @@ class VaultBrowser:
         self.context_menu.add_command(label=" OPEN", command=self.run_selected_ctx)
         self.context_actions["open"] = self.context_menu.index("end")
         self.context_menu.add_command(
+            label=" EDIT WITH PAINT", command=self.edit_selected_image
+        )
+        self.context_actions["edit_paint"] = self.context_menu.index("end")
+        self.context_menu.add_command(
             label=" OPEN WITH IDE", command=self.open_selected_with_ide
         )
         self.context_actions["open_ide"] = self.context_menu.index("end")
@@ -523,9 +547,13 @@ class VaultBrowser:
         )
         self.new_submenu.add_command(label="New folder...", command=self.add_folder)
         self.new_submenu.add_command(
+            label="Create Photo...", command=self.create_new_photo
+        )
+        self.new_submenu.add_command(
             label="New text document...", command=lambda: self.create_new_doc(".txt")
         )
         self.context_menu.add_cascade(label="NEW", menu=self.new_submenu)
+        self.context_actions["new"] = self.context_menu.index("end")
         self.context_menu.add_command(
             label=" IMPORT FILE...", command=self.import_external_file
         )
@@ -571,14 +599,49 @@ class VaultBrowser:
 
     def show_context_menu(self, event):
         row = self.tree.identify_row(event.y)
-        if row and row not in self.tree.selection():
+        selection = self.tree.selection()
+        if row and row not in selection:
+            if selection:
+                self.tree.selection_remove(*selection)
             self.tree.selection_set(row)
         elif not row:
             self.tree.selection_remove(*self.tree.selection())
         self._update_context_menu()
         self.context_menu.post(event.x_root, event.y_root)
 
+    def _selected_meta(self, path=None):
+        if path is None:
+            selection = self.tree.selection()
+            if len(selection) != 1:
+                return None
+            path = selection[0]
+        if self.view_mode == "vault":
+            return self.entries.get(path)
+        if path == VAULT_ROOT_IID:
+            return {"is_dir": True, "is_vault_root": True}
+        try:
+            item_path = Path(path)
+            info = item_path.stat()
+        except OSError:
+            return None
+        return {
+            "is_dir": item_path.is_dir(),
+            "path": item_path,
+            "size": info.st_size,
+            "modified": info.st_mtime,
+        }
+
     def _context_directory(self):
+        if self.view_mode == "filesystem":
+            selection = self.tree.selection()
+            if len(selection) == 1:
+                selected = selection[0]
+                if selected == VAULT_ROOT_IID:
+                    return None
+                metadata = self._selected_meta(selected)
+                if metadata and metadata["is_dir"]:
+                    return Path(selected)
+            return self.current_fs_path
         selection = self.tree.selection()
         if len(selection) == 1:
             meta = self.entries.get(selection[0])
@@ -588,10 +651,12 @@ class VaultBrowser:
 
     def _update_context_menu(self):
         selection = self.tree.selection()
-        selected_meta = self.entries.get(selection[0]) if len(selection) == 1 else None
+        selected_meta = self._selected_meta() if len(selection) == 1 else None
         open_label = " OPEN"
         if selected_meta:
-            if selected_meta["is_dir"]:
+            if selected_meta.get("is_vault_root"):
+                open_label = " OPEN VAULT"
+            elif selected_meta["is_dir"]:
                 open_label = " OPEN FOLDER"
             else:
                 ext = os.path.splitext(selection[0])[1].lower()
@@ -611,9 +676,20 @@ class VaultBrowser:
             label=open_label,
             state="normal" if len(selection) == 1 else "disabled",
         )
+        can_edit_paint = bool(
+            selected_meta
+            and not selected_meta["is_dir"]
+            and os.path.splitext(selection[0])[1].lower() in IMAGE_EXTENSIONS
+            and not selected_meta.get("is_vault_root")
+        )
+        self.context_menu.entryconfigure(
+            self.context_actions["edit_paint"],
+            state="normal" if can_edit_paint else "disabled",
+        )
         can_open_ide = bool(
             selected_meta
             and not selected_meta["is_dir"]
+            and not selected_meta.get("is_vault_root")
             and os.path.splitext(selection[0])[1].lower() in CODE_EXTENSIONS
             and not (self.terminal_sessions or self.ide_sessions)
         )
@@ -622,7 +698,13 @@ class VaultBrowser:
             state="normal" if can_open_ide else "disabled",
         )
         can_rename = bool(
-            selected_meta and not (self.terminal_sessions or self.ide_sessions)
+            selected_meta
+            and not selected_meta.get("is_vault_root")
+            and not (
+                self.view_mode == "filesystem"
+                and Path(selection[0]).parent == Path(selection[0])
+            )
+            and not (self.terminal_sessions or self.ide_sessions)
         )
         self.context_menu.entryconfigure(
             self.context_actions["rename"],
@@ -632,7 +714,7 @@ class VaultBrowser:
             self.context_actions["extract"],
             state=(
                 "normal"
-                if any(
+                if self.view_mode == "vault" and any(
                     path in self.entries and not self.entries[path]["is_dir"]
                     for path in selection
                 )
@@ -641,20 +723,60 @@ class VaultBrowser:
         )
         self.context_menu.entryconfigure(
             self.context_actions["delete"],
-            state="normal" if selection else "disabled",
+            state=(
+                "normal"
+                if selection
+                and all(
+                    (meta := self._selected_meta(path)) is not None
+                    and not meta.get("is_vault_root")
+                    and not (
+                        self.view_mode == "filesystem"
+                        and Path(path).parent == Path(path)
+                    )
+                    for path in selection
+                )
+                else "disabled"
+            ),
         )
         self.context_menu.entryconfigure(
             self.context_actions["properties"],
             state="normal" if len(selection) <= 1 else "disabled",
         )
 
-        can_copy = len(selection) == 1 and selected_meta is not None
+        can_copy = bool(
+            len(selection) == 1
+            and selected_meta is not None
+            and not selected_meta.get("is_vault_root")
+            and not (
+                self.view_mode == "filesystem"
+                and Path(selection[0]).parent == Path(selection[0])
+            )
+        )
         destination = self._context_directory()
-        paste_path = f"{destination}/{self.clipboard['name']}".strip("/") if self.clipboard else ""
-        can_paste = bool(self.clipboard and paste_path != self.clipboard["source"])
-        if self.clipboard and self.clipboard["meta"]["is_dir"]:
-            source_prefix = self.clipboard["source"].rstrip("/") + "/"
-            can_paste = can_paste and not paste_path.startswith(source_prefix)
+        can_paste = bool(
+            self.clipboard
+            and destination is not None
+            and self.clipboard.get("mode") == self.view_mode
+        )
+        if can_paste and self.view_mode == "vault":
+            paste_path = f"{destination}/{self.clipboard['name']}".strip("/")
+            source = self.clipboard["source"]
+            if paste_path == source:
+                can_paste = False
+            elif self.clipboard["meta"]["is_dir"]:
+                source_prefix = source.rstrip("/") + "/"
+                can_paste = not paste_path.startswith(source_prefix)
+        elif can_paste:
+            source_path = Path(self.clipboard["source"])
+            paste_path = destination / self.clipboard["name"]
+            can_paste = paste_path != source_path
+            if self.clipboard["meta"]["is_dir"]:
+                try:
+                    paste_path.relative_to(source_path)
+                except ValueError:
+                    pass
+                else:
+                    can_paste = False
         self.org_submenu.entryconfigure(
             self.clipboard_actions["copy"],
             state="normal" if can_copy else "disabled",
@@ -670,6 +792,15 @@ class VaultBrowser:
         self.context_menu.entryconfigure(
             self.context_actions["manage"],
             state="normal" if can_copy or self.clipboard else "disabled",
+        )
+        can_create = destination is not None
+        self.context_menu.entryconfigure(
+            self.context_actions["new"],
+            state="normal" if can_create else "disabled",
+        )
+        self.context_menu.entryconfigure(
+            self.context_actions["import"],
+            state="normal" if can_create else "disabled",
         )
 
     def _rel_path(self, name: str) -> str:
@@ -688,6 +819,8 @@ class VaultBrowser:
                     self.entries[clean_name] = {"is_dir": False, "data": zf.read(info.filename)}
         self.vault_path = path
         self.current_dir = ""
+        self.view_mode = "vault"
+        self.current_fs_path = None
 
     def save_zip_archive(self, path: str):
         with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -699,6 +832,13 @@ class VaultBrowser:
         self.vault_path = path
 
     def open_vault_dialog(self):
+        if self._vault_image_sessions_open():
+            show_themed_error(
+                self.root,
+                "PAINT STILL OPEN",
+                "Close Paint before switching to another vault.",
+            )
+            return
         path = filedialog.askopenfilename(
             title="Open Vault Archive",
             filetypes=[("Vault / ZIP Archives", "*.zip *.vault *.axv"), ("All Files", "*.*")],
@@ -711,6 +851,13 @@ class VaultBrowser:
                 show_themed_error(self.root, "OPEN ERROR", str(e))
 
     def save_vault_dialog(self):
+        if self._vault_image_sessions_open():
+            show_themed_error(
+                self.root,
+                "PAINT STILL OPEN",
+                "Close Paint so its image changes can be saved into the vault first.",
+            )
+            return
         path = filedialog.asksaveasfilename(
             title="Save Vault Archive",
             defaultextension=".zip",
@@ -730,14 +877,94 @@ class VaultBrowser:
             if not os.path.exists(p):
                 continue
             if zipfile.is_zipfile(p):
+                if self._vault_image_sessions_open():
+                    show_themed_error(
+                        self.root,
+                        "PAINT STILL OPEN",
+                        "Close Paint before switching to another vault.",
+                    )
+                    continue
                 self.load_zip_archive(p)
             elif os.path.isfile(p):
-                rel = self._rel_path(os.path.basename(p))
-                self.entries[rel] = {"is_dir": False, "data": smart_decode(p)}
+                if self.view_mode == "filesystem":
+                    if self.current_fs_path is None:
+                        show_themed_error(
+                            self.root,
+                            "CHOOSE A FOLDER",
+                            "Open a folder before dropping files into the computer view.",
+                        )
+                        continue
+                    try:
+                        shutil.copy2(p, self.current_fs_path / os.path.basename(p))
+                    except OSError as error:
+                        show_themed_error(self.root, "IMPORT FAILED", str(error))
+                else:
+                    rel = self._rel_path(os.path.basename(p))
+                    self.entries[rel] = {"is_dir": False, "data": smart_decode(p)}
         self.refresh_view()
 
     def navigate_to(self, target: str):
-        target = target.replace("Vault:", "").strip()
+        target = target.strip()
+        if target.casefold() == "this pc":
+            self.view_mode = "filesystem"
+            self.current_fs_path = None
+            self.refresh_view()
+            return
+        if target.casefold().startswith("vault:"):
+            self.view_mode = "vault"
+            self.current_fs_path = None
+            self.current_dir = target[len("Vault:"):].strip("/\\")
+            self.refresh_view()
+            return
+
+        if os.name == "nt" and len(target) == 2 and target[1] == ":":
+            target += "\\"
+        absolute_path = Path(target)
+        if absolute_path.is_absolute():
+            try:
+                if absolute_path.is_dir():
+                    self.view_mode = "filesystem"
+                    self.current_fs_path = absolute_path.resolve(strict=True)
+                    self.refresh_view()
+                else:
+                    show_themed_error(
+                        self.root,
+                        "LOCATION NOT FOUND",
+                        f"Folder not found:\n{absolute_path}",
+                    )
+            except OSError as error:
+                show_themed_error(self.root, "LOCATION ERROR", str(error))
+            return
+
+        if self.view_mode == "filesystem":
+            if target in ("", "/"):
+                self.current_fs_path = None
+            elif target == "..":
+                if self.current_fs_path is not None:
+                    parent = self.current_fs_path.parent
+                    self.current_fs_path = (
+                        None if parent == self.current_fs_path else parent
+                    )
+            else:
+                candidate = Path(target)
+                if self.current_fs_path is not None:
+                    candidate = self.current_fs_path / candidate
+                try:
+                    if candidate.is_dir():
+                        self.current_fs_path = candidate.resolve(strict=True)
+                    else:
+                        show_themed_error(
+                            self.root,
+                            "LOCATION NOT FOUND",
+                            f"Folder not found:\n{candidate}",
+                        )
+                        return
+                except OSError as error:
+                    show_themed_error(self.root, "LOCATION ERROR", str(error))
+                    return
+            self.refresh_view()
+            return
+
         if target in ("", "/"):
             self.current_dir = ""
         elif target == "..":
@@ -763,10 +990,10 @@ class VaultBrowser:
         return "break"
 
     def request_close(self):
-        if self.terminal_sessions or self.ide_sessions:
+        if self.terminal_sessions or self.ide_sessions or self.image_edit_sessions:
             messagebox.showwarning(
                 "Workspace Still Open",
-                "Close the terminal and IDE first so their file changes can be saved to the vault.",
+                "Close open editors, terminal sessions, and IDE workspaces before closing.",
                 parent=self.root,
             )
             return
@@ -790,6 +1017,17 @@ class VaultBrowser:
         return work_dir
 
     def open_terminal(self):
+        if self.view_mode == "filesystem":
+            working_dir = self.current_fs_path or Path.home()
+            try:
+                subprocess.Popen(
+                    tool_command("terminal", str(working_dir)),
+                    cwd=str(working_dir),
+                )
+            except OSError as error:
+                show_themed_error(self.root, "TERMINAL FAILED", str(error))
+            return
+
         if self.terminal_sessions or self.ide_sessions:
             show_themed_error(
                 self.root,
@@ -827,6 +1065,22 @@ class VaultBrowser:
     def open_selected_with_ide(self):
         selection = self.tree.selection()
         if len(selection) != 1:
+            return
+
+        if self.view_mode == "filesystem":
+            path = Path(selection[0])
+            if (
+                not path.is_file()
+                or path.suffix.lower() not in CODE_EXTENSIONS
+            ):
+                return
+            try:
+                subprocess.Popen(
+                    tool_command("ide", str(path.parent), str(path)),
+                    cwd=str(path.parent),
+                )
+            except OSError as error:
+                show_themed_error(self.root, "IDE FAILED", str(error))
             return
 
         rel_path = selection[0]
@@ -867,7 +1121,11 @@ class VaultBrowser:
         self._schedule_terminal_poll()
 
     def open_ide(self):
-        working_directory = str(Path.cwd())
+        working_directory = str(
+            (self.current_fs_path or Path.home())
+            if self.view_mode == "filesystem"
+            else Path.cwd()
+        )
         try:
             subprocess.Popen(
                 tool_command("ide", working_directory),
@@ -969,6 +1227,16 @@ class VaultBrowser:
         for item in self.tree.get_children():
             self.tree.delete(item)
 
+        self.extract_button.config(
+            state="normal" if self.view_mode == "vault" else "disabled"
+        )
+        if self.view_mode == "filesystem":
+            self._refresh_filesystem_view()
+            return
+
+        self.tree.heading("size", text="SIZE", anchor="e")
+        self.tree.heading("packed", text="PACKED", anchor="e")
+        self.tree.heading("type", text="TYPE", anchor="w")
         prefix = f"{self.current_dir}/" if self.current_dir else ""
         shown_dirs = set()
         shown_files = []
@@ -1018,6 +1286,94 @@ class VaultBrowser:
         self.address_var.set(
             f"Vault:/{self.current_dir}".rstrip("/") + ("/" if not self.current_dir else "")
         )
+        self.status_label.config(text="[ VAULT READY ]")
+
+    def _filesystem_roots(self):
+        if os.name == "nt":
+            return [
+                Path(f"{letter}:\\")
+                for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                if os.path.exists(f"{letter}:\\")
+            ]
+        return [Path("/")]
+
+    def _refresh_filesystem_view(self):
+        self.tree.heading("size", text="DATE MODIFIED", anchor="w")
+        self.tree.heading("packed", text="TYPE", anchor="w")
+        self.tree.heading("type", text="SIZE", anchor="e")
+        self.tree.column("size", width=150, anchor="w")
+        self.tree.column("packed", width=140, anchor="w")
+        self.tree.column("type", width=100, anchor="e")
+
+        if self.current_fs_path is None:
+            roots = self._filesystem_roots()
+            for drive in roots:
+                drive_text = f"{drive.drive} ({drive})" if os.name == "nt" else str(drive)
+                self.tree.insert(
+                    "",
+                    "end",
+                    iid=str(drive),
+                    text=f"💽 {drive_text}",
+                    values=("", "Drive", ""),
+                )
+            self.tree.insert(
+                "",
+                "end",
+                iid=VAULT_ROOT_IID,
+                text="📦 Vault:/",
+                values=("", "Universal Vault", ""),
+            )
+            self.address_var.set("This PC")
+            self.status_label.config(text=f"[ {len(roots)} DRIVE(S) ]")
+            return
+
+        self.address_var.set(str(self.current_fs_path))
+        try:
+            children = list(self.current_fs_path.iterdir())
+        except OSError as error:
+            show_themed_error(self.root, "FOLDER ERROR", str(error))
+            self.status_label.config(text="[ ACCESS ERROR ]")
+            return
+
+        rows = []
+        failures = []
+        for path in children:
+            try:
+                metadata = path.stat()
+                is_dir = path.is_dir()
+            except OSError as error:
+                failures.append(f"{path.name}: {error}")
+                continue
+            modified = time.strftime(
+                "%m/%d/%Y %I:%M %p",
+                time.localtime(metadata.st_mtime),
+            )
+            extension = path.suffix.lower()
+            item_type = "File folder" if is_dir else (
+                f"{extension[1:].upper()} File" if extension else "File"
+            )
+            size = "" if is_dir else f"{metadata.st_size / 1024:.1f} KB"
+            rows.append((is_dir, path, modified, item_type, size))
+
+        for is_dir, path, modified, item_type, size in sorted(
+            rows,
+            key=lambda row: (not row[0], row[1].name.casefold()),
+        ):
+            self.tree.insert(
+                "",
+                "end",
+                iid=str(path),
+                text=f"{'📁' if is_dir else '📄'} {path.name}",
+                values=(modified, item_type, size),
+            )
+
+        self.status_label.config(text=f"[ {len(rows)} ITEM(S) ]")
+        if failures:
+            show_themed_error(
+                self.root,
+                "ITEM ACCESS ERROR",
+                "\n".join(failures[:5]),
+            )
 
     def toggle_all(self):
         all_ids = self.tree.get_children()
@@ -1030,6 +1386,26 @@ class VaultBrowser:
         sel = self.tree.selection()
         if not sel:
             return
+        if self.view_mode == "filesystem":
+            selected = sel[0]
+            if selected == VAULT_ROOT_IID:
+                self.view_mode = "vault"
+                self.current_dir = ""
+                self.current_fs_path = None
+                self.refresh_view()
+                return
+            path = Path(selected)
+            try:
+                if path.is_dir():
+                    self.current_fs_path = path.resolve(strict=True)
+                    self.refresh_view()
+                    return
+            except OSError as error:
+                show_themed_error(self.root, "LOCATION ERROR", str(error))
+                return
+            self.open_local_file(path)
+            return
+
         rel_path = sel[0]
         meta = self.entries.get(rel_path)
         if not meta:
@@ -1075,6 +1451,138 @@ class VaultBrowser:
                 subprocess.Popen(["xdg-open", temp_path])
         except Exception as e:
             show_themed_error(self.root, "OPEN FAILED", str(e))
+
+    def open_local_file(self, path):
+        try:
+            path = Path(path).resolve(strict=True)
+            extension = path.suffix.lower()
+            if extension in TEXT_EXTENSIONS:
+                command = tool_command("text_editor", str(path))
+            elif extension in VIDEO_EXTENSIONS:
+                command = tool_command("video_player", str(path))
+            elif extension in AUDIO_EXTENSIONS:
+                command = tool_command("audio_player", str(path))
+            elif extension in IMAGE_EXTENSIONS:
+                command = tool_command("picture_viewer", str(path))
+            else:
+                if os.name == "nt":
+                    os.startfile(str(path))
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", str(path)], cwd=str(path.parent))
+                else:
+                    subprocess.Popen(["xdg-open", str(path)], cwd=str(path.parent))
+                return
+            subprocess.Popen(command, cwd=str(path.parent))
+        except OSError as error:
+            show_themed_error(self.root, "OPEN FAILED", str(error))
+
+    def edit_selected_image(self):
+        selection = self.tree.selection()
+        if len(selection) != 1:
+            return
+        path = selection[0]
+        meta = self._selected_meta(path)
+        if not meta or meta["is_dir"] or os.path.splitext(path)[1].lower() not in IMAGE_EXTENSIONS:
+            return
+        if self.view_mode == "filesystem":
+            self._start_local_image_editor(Path(path))
+        else:
+            self._start_vault_image_editor(path)
+
+    def _start_local_image_editor(self, path):
+        try:
+            process = subprocess.Popen(
+                tool_command("paint", "--edit-image", str(path.resolve())),
+                cwd=str(path.parent),
+            )
+        except OSError as error:
+            show_themed_error(self.root, "PAINT FAILED", str(error))
+            return
+        session_id = f"local:{process.pid}"
+        self.image_edit_sessions[session_id] = {
+            "process": process,
+            "local_path": path,
+        }
+        self._schedule_image_edit_poll()
+
+    def _start_vault_image_editor(self, rel_path, temp_path=None):
+        meta = self.entries.get(rel_path)
+        if not meta or meta["is_dir"]:
+            return
+        if temp_path is None:
+            temp_path = get_temp_path(Path(rel_path).suffix or ".png")
+        try:
+            if not Path(temp_path).exists():
+                Path(temp_path).write_bytes(ensure_binary(meta["data"]))
+            process = subprocess.Popen(
+                tool_command("paint", "--edit-image", temp_path),
+                cwd=str(Path(temp_path).parent),
+            )
+        except OSError as error:
+            try:
+                os.remove(temp_path)
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup_error:
+                show_themed_error(self.root, "TEMP CLEANUP ERROR", str(cleanup_error))
+            show_themed_error(self.root, "PAINT FAILED", str(error))
+            return
+
+        self.image_edit_sessions[temp_path] = {
+            "process": process,
+            "rel_path": rel_path,
+        }
+        TEMP_TRACKER.append(temp_path)
+        self._schedule_image_edit_poll()
+
+    def _schedule_image_edit_poll(self):
+        if not self._image_edit_poll_scheduled:
+            self._image_edit_poll_scheduled = True
+            self.root.after(500, self._poll_image_edit_sessions)
+
+    def _vault_image_sessions_open(self):
+        return any(
+            "rel_path" in session
+            for session in self.image_edit_sessions.values()
+        )
+
+    def _poll_image_edit_sessions(self):
+        self._image_edit_poll_scheduled = False
+        for temp_path, session in list(self.image_edit_sessions.items()):
+            process = session["process"]
+            if process.poll() is None:
+                continue
+            self.image_edit_sessions.pop(temp_path, None)
+            if process.returncode:
+                show_themed_error(
+                    self.root,
+                    "PAINT EXITED",
+                    f"Paint exited with code {process.returncode}.",
+                )
+            if "local_path" in session:
+                if self.view_mode == "filesystem":
+                    self.refresh_view()
+                continue
+            try:
+                updated_data = Path(temp_path).read_bytes()
+            except OSError as error:
+                show_themed_error(self.root, "IMAGE READ ERROR", str(error))
+            else:
+                meta = self.entries.get(session["rel_path"])
+                if meta and not meta["is_dir"]:
+                    meta["data"] = updated_data
+                    if self.view_mode == "vault":
+                        self.refresh_view()
+            try:
+                os.remove(temp_path)
+                if temp_path in TEMP_TRACKER:
+                    TEMP_TRACKER.remove(temp_path)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                show_themed_error(self.root, "TEMP CLEANUP ERROR", str(error))
+        if self.image_edit_sessions:
+            self._schedule_image_edit_poll()
 
     def edit_selected_text(self):
         selection = self.tree.selection()
@@ -1158,19 +1666,147 @@ class VaultBrowser:
             self._schedule_editor_poll()
 
     def import_external_file(self):
-        paths = filedialog.askopenfilenames(title="Import Files into Vault")
+        destination = self._context_directory()
+        if self.view_mode == "filesystem" and destination is None:
+            show_themed_error(
+                self.root,
+                "CHOOSE A FOLDER",
+                "Open a folder before copying files into it.",
+            )
+            return
+        title = (
+            "Copy Files into Folder"
+            if self.view_mode == "filesystem"
+            else "Import Files into Vault"
+        )
+        paths = filedialog.askopenfilenames(title=title)
         for p in paths:
             if os.path.isfile(p):
-                rel = self._rel_path(os.path.basename(p))
-                self.entries[rel] = {"is_dir": False, "data": smart_decode(p)}
+                if self.view_mode == "filesystem":
+                    target = destination / os.path.basename(p)
+                    if target.exists():
+                        show_themed_error(
+                            self.root,
+                            "ITEM EXISTS",
+                            f"An item already exists:\n{target}",
+                        )
+                        continue
+                    try:
+                        shutil.copy2(p, target)
+                    except OSError as error:
+                        show_themed_error(self.root, "COPY FAILED", str(error))
+                else:
+                    rel = self._rel_path(os.path.basename(p))
+                    self.entries[rel] = {"is_dir": False, "data": smart_decode(p)}
         self.refresh_view()
 
     def add_folder(self):
         name = sd.askstring("New Folder", "Enter folder name:", parent=self.root)
-        if name:
+        if not name:
+            return
+        if not self._valid_item_name(name):
+            show_themed_error(self.root, "INVALID NAME", "Enter a valid folder name.")
+            return
+        if self.view_mode == "filesystem":
+            destination = self._context_directory()
+            if destination is None:
+                return
+            target = destination / name
+            try:
+                target.mkdir()
+            except OSError as error:
+                show_themed_error(self.root, "CREATE FOLDER FAILED", str(error))
+        else:
             rel = f"{self._context_directory()}/{name.strip('/')}".strip("/")
             self.entries[rel] = {"is_dir": True, "data": b""}
+        self.refresh_view()
+
+    def create_new_photo(self):
+        destination = self._context_directory()
+        if destination is None:
+            return
+        name = sd.askstring(
+            "Create Photo",
+            "Image file name:",
+            initialvalue="New Photo.png",
+            parent=self.root,
+        )
+        if not name:
+            return
+        name = name.strip()
+        if not name.lower().endswith(".png"):
+            name += ".png"
+        if not self._valid_item_name(name):
+            show_themed_error(
+                self.root,
+                "INVALID NAME",
+                "Enter a file name without path separators or reserved characters.",
+            )
+            return
+
+        if self.view_mode == "filesystem":
+            target = destination / name
+            if target.exists():
+                show_themed_error(
+                    self.root,
+                    "ITEM EXISTS",
+                    f"An item already exists:\n{target}",
+                )
+                return
+            try:
+                self._create_blank_png(target)
+            except OSError as error:
+                show_themed_error(self.root, "CREATE PHOTO FAILED", str(error))
+                return
             self.refresh_view()
+            self._start_local_image_editor(target)
+            return
+
+        rel_path = f"{destination}/{name}".strip("/")
+        if rel_path in self.entries:
+            show_themed_error(
+                self.root,
+                "ITEM EXISTS",
+                f"An item already exists:\n{rel_path}",
+            )
+            return
+        temp_path = get_temp_path(".png")
+        try:
+            self._create_blank_png(Path(temp_path))
+            self.entries[rel_path] = {
+                "is_dir": False,
+                "data": Path(temp_path).read_bytes(),
+            }
+        except OSError as error:
+            try:
+                os.remove(temp_path)
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup_error:
+                show_themed_error(self.root, "TEMP CLEANUP ERROR", str(cleanup_error))
+            show_themed_error(self.root, "CREATE PHOTO FAILED", str(error))
+            return
+        self.refresh_view()
+        self._start_vault_image_editor(rel_path, temp_path=temp_path)
+
+    @staticmethod
+    def _create_blank_png(path):
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QImage
+
+        image = QImage(512, 512, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        if not image.save(str(path), "PNG"):
+            raise OSError(f"Could not create image file: {path}")
+
+    @staticmethod
+    def _valid_item_name(name):
+        return bool(
+            name
+            and name not in {".", ".."}
+            and not any(character in name for character in '<>:"/\\|?*')
+            and not any(ord(character) < 32 for character in name)
+        )
 
     def create_new_doc(self, ext: str):
         name = sd.askstring("New Document", f"Enter file name ({ext}):", parent=self.root)
@@ -1178,6 +1814,22 @@ class VaultBrowser:
             return
         if not name.lower().endswith(ext.lower()):
             name += ext
+        if not self._valid_item_name(name):
+            show_themed_error(self.root, "INVALID NAME", "Enter a valid file name.")
+            return
+        if self.view_mode == "filesystem":
+            destination = self._context_directory()
+            if destination is None:
+                return
+            path = destination / name
+            try:
+                path.touch(exist_ok=False)
+            except OSError as error:
+                show_themed_error(self.root, "CREATE FILE FAILED", str(error))
+                return
+            self.refresh_view()
+            self.open_local_file(path)
+            return
         rel = f"{self._context_directory()}/{name}".strip("/")
         self.entries[rel] = {"is_dir": False, "data": b""}
         self.refresh_view()
@@ -1187,6 +1839,20 @@ class VaultBrowser:
         sel = self.tree.selection()
         if not sel:
             return
+        if self.view_mode == "filesystem":
+            path = sel[0]
+            meta = self._selected_meta(path)
+            if not meta or meta.get("is_vault_root") or Path(path).parent == Path(path):
+                return
+            self.clipboard = {
+                "mode": "filesystem",
+                "source": str(Path(path).resolve()),
+                "name": Path(path).name,
+                "meta": {"is_dir": meta["is_dir"]},
+                "move": move,
+            }
+            return
+
         rel_path = sel[0]
         meta = self.entries.get(rel_path)
         if not meta:
@@ -1198,6 +1864,7 @@ class VaultBrowser:
             if path == rel_path or path.startswith(prefix)
         }
         self.clipboard = {
+            "mode": "vault",
             "source": rel_path,
             "name": os.path.basename(rel_path),
             "meta": {"is_dir": meta["is_dir"], "data": bytes(meta["data"])},
@@ -1209,6 +1876,42 @@ class VaultBrowser:
         if not self.clipboard:
             return
         dest_dir = self._context_directory()
+        if dest_dir is None or self.clipboard.get("mode") != self.view_mode:
+            return
+        if self.view_mode == "filesystem":
+            source = Path(self.clipboard["source"])
+            destination = dest_dir / self.clipboard["name"]
+            if destination == source:
+                return
+            if self.clipboard["meta"]["is_dir"]:
+                try:
+                    destination.relative_to(source)
+                except ValueError:
+                    pass
+                else:
+                    return
+            if destination.exists():
+                show_themed_error(
+                    self.root,
+                    "ITEM EXISTS",
+                    f"An item already exists:\n{destination}",
+                )
+                return
+            try:
+                if self.clipboard["move"]:
+                    shutil.move(str(source), str(destination))
+                elif self.clipboard["meta"]["is_dir"]:
+                    shutil.copytree(source, destination)
+                else:
+                    shutil.copy2(source, destination)
+            except OSError as error:
+                show_themed_error(self.root, "PASTE FAILED", str(error))
+                return
+            if self.clipboard["move"]:
+                self.clipboard = None
+            self.refresh_view()
+            return
+
         dest = f"{dest_dir}/{self.clipboard['name']}".strip("/")
         source = self.clipboard["source"]
         if dest == source or (
@@ -1243,6 +1946,39 @@ class VaultBrowser:
         sel = self.tree.selection()
         if not sel:
             return
+        if self.view_mode == "vault" and self._vault_image_sessions_open():
+            show_themed_error(
+                self.root,
+                "PAINT STILL OPEN",
+                "Close Paint before deleting vault items.",
+            )
+            return
+        if self.view_mode == "filesystem":
+            deletable = [
+                Path(path)
+                for path in sel
+                if path != VAULT_ROOT_IID
+                and Path(path).parent != Path(path)
+            ]
+            if not deletable:
+                return
+            if not messagebox.askyesno(
+                "Permanently Delete",
+                f"Permanently delete {len(deletable)} selected item(s)?",
+                parent=self.root,
+            ):
+                return
+            for path in deletable:
+                try:
+                    if path.is_dir() and not path.is_symlink():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink()
+                except OSError as error:
+                    show_themed_error(self.root, "DELETE FAILED", str(error))
+            self.refresh_view()
+            return
+
         if not messagebox.askyesno(
             "Delete Items",
             f"Delete {len(sel)} selected item(s)?",
@@ -1260,15 +1996,62 @@ class VaultBrowser:
         selection = self.tree.selection()
         if len(selection) != 1:
             return
-        if self.terminal_sessions or self.ide_sessions:
+        if (
+            self.terminal_sessions
+            or self.ide_sessions
+            or (
+                self.view_mode == "vault"
+                and self._vault_image_sessions_open()
+            )
+            or (self.view_mode == "filesystem" and self.image_edit_sessions)
+        ):
             show_themed_error(
                 self.root,
                 "WORKSPACE OPEN",
-                "Close the current terminal or IDE before renaming vault items.",
+                "Close the current editor, terminal, or IDE before renaming items.",
             )
             return
 
         source = selection[0]
+        if self.view_mode == "filesystem":
+            if source == VAULT_ROOT_IID:
+                return
+            source_path = Path(source)
+            old_name = source_path.name
+            new_name = sd.askstring(
+                "Rename Item",
+                "Enter a new name:",
+                initialvalue=old_name,
+                parent=self.root,
+            )
+            if new_name is None:
+                return
+            new_name = new_name.strip()
+            if not self._valid_item_name(new_name):
+                show_themed_error(
+                    self.root,
+                    "INVALID NAME",
+                    "Use a non-empty name without path separators or reserved characters.",
+                )
+                return
+            destination = source_path.with_name(new_name)
+            if destination.exists():
+                show_themed_error(
+                    self.root,
+                    "ITEM EXISTS",
+                    f"An item already exists:\n{destination}",
+                )
+                return
+            try:
+                source_path.rename(destination)
+            except OSError as error:
+                show_themed_error(self.root, "RENAME FAILED", str(error))
+                return
+            self.refresh_view()
+            if self.tree.exists(str(destination)):
+                self.tree.selection_set(str(destination))
+            return
+
         if source not in self.entries:
             return
         old_name = source.rsplit("/", 1)[-1]
@@ -1281,12 +2064,7 @@ class VaultBrowser:
         if new_name is None:
             return
         new_name = new_name.strip()
-        if (
-            not new_name
-            or new_name in {".", ".."}
-            or any(character in new_name for character in '<>:"/\\|?*')
-            or any(ord(character) < 32 for character in new_name)
-        ):
+        if not self._valid_item_name(new_name):
             show_themed_error(
                 self.root,
                 "INVALID NAME",
@@ -1338,6 +2116,8 @@ class VaultBrowser:
             self.tree.selection_set(destination)
 
     def extract_selected(self):
+        if self.view_mode != "vault":
+            return
         sel = self.tree.selection()
         if not sel:
             return
@@ -1361,6 +2141,46 @@ class VaultBrowser:
 
     def show_properties(self):
         sel = self.tree.selection()
+        if self.view_mode == "filesystem":
+            if not sel:
+                target = "This PC"
+                stats = {
+                    "Path": target,
+                    "Type": "Computer",
+                    "Drives": str(len(self._filesystem_roots())),
+                }
+                ThemedProperties(self.root, "This PC", stats)
+                return
+            selected = sel[0]
+            if selected == VAULT_ROOT_IID:
+                ThemedProperties(
+                    self.root,
+                    "Vault:/",
+                    {
+                        "Path": "Vault:/",
+                        "Type": "Virtual Vault",
+                        "Items": str(len(self.entries)),
+                    },
+                )
+                return
+            path = Path(selected)
+            try:
+                metadata = path.stat()
+            except OSError as error:
+                show_themed_error(self.root, "PROPERTIES ERROR", str(error))
+                return
+            stats = {
+                "Path": str(path),
+                "Type": "Folder" if path.is_dir() else (path.suffix or "File"),
+                "Size": "—" if path.is_dir() else f"{metadata.st_size} bytes",
+                "Modified": time.strftime(
+                    "%Y-%m-%d %H:%M:%S",
+                    time.localtime(metadata.st_mtime),
+                ),
+            }
+            ThemedProperties(self.root, path.name or str(path), stats)
+            return
+
         target = sel[0] if sel else (self.current_dir or "Vault:/")
         meta = self.entries.get(target)
         stats = {
@@ -1373,11 +2193,13 @@ class VaultBrowser:
 
     def show_help(self):
         messagebox.showinfo(
-            "Universal Vault Help",
+            "Universal Vault File Explorer Help",
+            "• Browse local disks from This PC, or open Vault:/ to work with archive contents.\n"
             "• Double-click folders to enter, media files to play, and text files to edit.\n"
             "• Drag & drop files or ZIP archives onto the window.\n"
-            "• Right-click items for context-aware open, edit, copy, move, extract, and delete actions.\n"
-            "• Type cmd in the address bar to open a terminal in the current vault folder.\n"
+            "• Right-click a folder, choose New > Create Photo; right-click an image to edit it in Paint.\n"
+            "• Press Ctrl+S in Paint to save; save the vault after Paint closes.\n"
+            "• Type cmd in the address bar to open a terminal in the current folder.\n"
             "• Press F11 for fullscreen.",
         )
 

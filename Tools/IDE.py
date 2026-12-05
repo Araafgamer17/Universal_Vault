@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QSplitter,
+    QSplitterHandle,
     QTreeView,
     QToolBar,
     QVBoxLayout,
@@ -25,6 +26,62 @@ if __package__:
 else:
     from Terminal import Terminal
     from Text_editor import TextEditor
+
+
+class _SnappingSplitter(QSplitter):
+    def __init__(self, orientation, default_ratio, parent=None, snap_threshold=18):
+        self.default_ratio = default_ratio
+        self.snap_threshold = snap_threshold
+        super().__init__(orientation, parent)
+        self.setChildrenCollapsible(False)
+        self.setOpaqueResize(False)
+
+    def createHandle(self):
+        return _SnappingSplitterHandle(self.orientation(), self)
+
+    def snap_after_drag(self):
+        if self.count() != 2:
+            return
+        extent = self.width() if self.orientation() == Qt.Orientation.Horizontal else self.height()
+        available = extent - self.handleWidth()
+        if self.orientation() == Qt.Orientation.Horizontal:
+            first_minimum = max(
+                self.widget(0).minimumWidth(),
+                self.widget(0).minimumSizeHint().width(),
+            )
+            second_minimum = max(
+                self.widget(1).minimumWidth(),
+                self.widget(1).minimumSizeHint().width(),
+            )
+        else:
+            first_minimum = max(
+                self.widget(0).minimumHeight(),
+                self.widget(0).minimumSizeHint().height(),
+            )
+            second_minimum = max(
+                self.widget(1).minimumHeight(),
+                self.widget(1).minimumSizeHint().height(),
+            )
+        minimum_position = first_minimum
+        maximum_position = available - second_minimum
+        target = min(
+            max(round(available * self.default_ratio), minimum_position),
+            maximum_position,
+        )
+        sizes = self.sizes()
+        if len(sizes) != 2:
+            return
+        snap_points = (minimum_position, target, maximum_position)
+        nearest = min(snap_points, key=lambda point: abs(sizes[0] - point))
+        if abs(sizes[0] - nearest) <= self.snap_threshold:
+            self.setSizes([nearest, available - nearest])
+
+
+class _SnappingSplitterHandle(QSplitterHandle):
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.splitter().snap_after_drag()
 
 
 class IDE(QMainWindow):
@@ -52,6 +109,9 @@ class IDE(QMainWindow):
             "selection-background-color: #003366; }"
             "QTreeView::item:hover { background: #111111; }"
             "QSplitter::handle { background: #0a0a0a; }"
+            "QSplitter::handle:horizontal { width: 5px; }"
+            "QSplitter::handle:vertical { height: 5px; }"
+            "QSplitter::handle:hover { background: #00FF41; }"
             "QStatusBar { background: #0a0a0a; color: #00FF41; "
             "border-top: 1px solid #00FF41; }"
             "QToolBar { background: #0a0a0a; border: 0; spacing: 4px; }"
@@ -77,16 +137,22 @@ class IDE(QMainWindow):
 
         self._setup_toolbar()
         self._setup_explorer()
-        self.workspace_splitter = QSplitter(Qt.Orientation.Vertical, self)
+        self.workspace_splitter = _SnappingSplitter(
+            Qt.Orientation.Vertical,
+            default_ratio=0.5,
+            parent=self,
+        )
         self.workspace_splitter.addWidget(self.editor)
         self.workspace_splitter.addWidget(self.terminal)
-        self.workspace_splitter.setSizes([560, 260])
+        self.workspace_splitter.setSizes([1, 1])
 
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.main_splitter.addWidget(self.explorer)
         self.main_splitter.addWidget(self.workspace_splitter)
         self.main_splitter.setSizes([250, 850])
         self.main_splitter.setStretchFactor(1, 1)
+        self.main_splitter.setChildrenCollapsible(False)
+        self.main_splitter.handle(1).setEnabled(False)
         self.setCentralWidget(self.main_splitter)
         self.statusBar().showMessage(f"READY  •  {self.working_directory}")
         self._update_window_title()
@@ -126,6 +192,7 @@ class IDE(QMainWindow):
 
     def _setup_explorer(self):
         self.explorer = QWidget(self)
+        self.explorer.setFixedWidth(250)
         explorer_layout = QVBoxLayout(self.explorer)
         explorer_layout.setContentsMargins(0, 0, 0, 0)
         explorer_layout.setSpacing(0)
@@ -178,8 +245,7 @@ class IDE(QMainWindow):
         root_index = self.file_model.setRootPath(str(self.working_directory))
         self.file_tree.setRootIndex(root_index)
         self.terminal.working_directory = self.working_directory
-        self.terminal.display_path = str(self.working_directory)
-        self.terminal.path_label.setText(self.terminal.display_path)
+        self.terminal.set_display_path(str(self.working_directory))
         self.statusBar().showMessage(f"READY  •  {self.working_directory}")
 
         process_state = self.terminal.process.state()

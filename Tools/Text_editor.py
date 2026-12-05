@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QPlainTextEdit,
+    QSizePolicy,
     QSizeGrip,
     QTabWidget,
     QVBoxLayout,
@@ -214,7 +215,10 @@ class TextEditor(QWidget):
         if master is None:
             self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.resize(900, 600)
-        self.setMinimumSize(480, 320)
+        if master is None:
+            self.setMinimumSize(480, 320)
+        else:
+            self.setMinimumSize(360, 220)
         self.setAcceptDrops(True)
         self._setup_ui()
         self._setup_shortcuts()
@@ -301,7 +305,8 @@ class TextEditor(QWidget):
         )
 
         root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(1, 1, 1, 1)
+        margin = 0 if self._master is not None else 1
+        root_layout.setContentsMargins(margin, margin, margin, margin)
         root_layout.setSpacing(0)
 
         self.header = QFrame(self)
@@ -314,8 +319,11 @@ class TextEditor(QWidget):
         self.title_label.setStyleSheet(
             "font-weight: bold; font-size: 12px; background: transparent;"
         )
-        header_layout.addWidget(self.title_label)
-        header_layout.addStretch()
+        self.title_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Preferred,
+        )
+        header_layout.addWidget(self.title_label, stretch=1)
 
         self.open_btn = QPushButton("OPEN FILE")
         self.open_btn.clicked.connect(self.open_file_dialog)
@@ -348,6 +356,10 @@ class TextEditor(QWidget):
 
         self.status_lbl = QLabel("[ UNSAVED DOCUMENT ]")
         self.status_lbl.setStyleSheet("background: transparent; font-size: 11px;")
+        self.status_lbl.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Preferred,
+        )
         status_layout.addWidget(self.status_lbl)
         status_layout.addStretch()
 
@@ -356,7 +368,9 @@ class TextEditor(QWidget):
             "color: #888888; background: transparent; font-size: 11px;"
         )
         status_layout.addWidget(self.cursor_lbl)
-        status_layout.addWidget(QSizeGrip(self))
+        self.size_grip = QSizeGrip(self)
+        self.size_grip.setVisible(self._master is None)
+        status_layout.addWidget(self.size_grip)
         root_layout.addWidget(status_panel)
         self._create_document()
 
@@ -386,6 +400,7 @@ class TextEditor(QWidget):
         self.status_lbl.setText(
             f"[ {'UNSAVED' if marker else 'READY'} ] {self.file_path or 'NEW DOCUMENT'}"
         )
+        self.status_lbl.setToolTip(self.file_path or "NEW DOCUMENT")
         self.documentStateChanged.emit()
 
     def _update_status(self, editor=None):
@@ -593,6 +608,9 @@ class TextEditor(QWidget):
             self.load_file(urls[0].toLocalFile())
 
     def mousePressEvent(self, event):
+        if self._master is not None:
+            super().mousePressEvent(event)
+            return
         if (
             event.button() == Qt.MouseButton.LeftButton
             and event.position().y() <= self.header.height()
@@ -600,6 +618,7 @@ class TextEditor(QWidget):
             self._drag_pos = (
                 event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             )
+            self.grabMouse()
             event.accept()
             return
         super().mousePressEvent(event)
@@ -613,6 +632,8 @@ class TextEditor(QWidget):
 
     def mouseReleaseEvent(self, event):
         self._drag_pos = None
+        if QWidget.mouseGrabber() is self:
+            self.releaseMouse()
         super().mouseReleaseEvent(event)
 
     def closeEvent(self, event: QCloseEvent):

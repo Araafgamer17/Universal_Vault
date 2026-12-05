@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 
 from PySide6.QtCore import Qt, QProcess, Signal
-from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut, QTextCursor
+from PySide6.QtGui import QCloseEvent, QFontMetrics, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QPlainTextEdit,
+    QSizePolicy,
     QSizeGrip,
     QVBoxLayout,
     QWidget,
@@ -31,6 +32,34 @@ class CommandLine(QLineEdit):
             self.history_requested.emit(1)
             return
         super().keyPressEvent(event)
+
+
+class _ElidedPathLabel(QLabel):
+    def __init__(self, text, parent=None):
+        super().__init__(text, parent)
+        self._full_text = text
+        self.setToolTip(text)
+
+    def set_full_text(self, text):
+        self._full_text = text
+        self.setToolTip(text)
+        self._update_elided_text()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_elided_text()
+
+    def _update_elided_text(self):
+        if self.width() <= 0:
+            self.setText(self._full_text)
+            return
+        self.setText(
+            QFontMetrics(self.font()).elidedText(
+                self._full_text,
+                Qt.TextElideMode.ElideMiddle,
+                self.width(),
+            )
+        )
 
 
 class Terminal(QWidget):
@@ -69,7 +98,10 @@ class Terminal(QWidget):
         if not self._embedded:
             self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.resize(900, 600)
-        self.setMinimumSize(480, 320)
+        if self._embedded:
+            self.setMinimumSize(360, 180)
+        else:
+            self.setMinimumSize(480, 320)
         self._setup_ui()
 
         self.process = QProcess(self)
@@ -143,7 +175,8 @@ class Terminal(QWidget):
         )
 
         root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(1, 1, 1, 1)
+        margin = 0 if self._embedded else 1
+        root_layout.setContentsMargins(margin, margin, margin, margin)
         root_layout.setSpacing(0)
 
         self.header = QFrame(self)
@@ -156,14 +189,25 @@ class Terminal(QWidget):
         self.title_label.setStyleSheet(
             "font-weight: bold; font-size: 12px; background: transparent;"
         )
-        header_layout.addWidget(self.title_label)
-        header_layout.addStretch()
+        self.title_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Preferred,
+        )
+        header_layout.addWidget(self.title_label, stretch=2)
 
-        self.path_label = QLabel(self.display_path)
+        self.path_label = _ElidedPathLabel(self.display_path)
         self.path_label.setStyleSheet(
             "color: #888888; font-size: 11px; background: transparent;"
         )
-        header_layout.addWidget(self.path_label)
+        self.path_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Preferred,
+        )
+        self.path_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.path_label.setToolTip(self.display_path)
+        header_layout.addWidget(self.path_label, stretch=1)
 
         self.exit_btn = QPushButton("✕")
         self.exit_btn.setObjectName("exitBtn")
@@ -191,8 +235,20 @@ class Terminal(QWidget):
         self.command_line.returnPressed.connect(self.execute_command)
         self.command_line.history_requested.connect(self._move_history)
         input_layout.addWidget(self.command_line, stretch=1)
-        input_layout.addWidget(QSizeGrip(self))
+        self.size_grip = QSizeGrip(self)
+        self.size_grip.setVisible(not self._embedded)
+        input_layout.addWidget(self.size_grip)
         root_layout.addWidget(input_panel)
+        self.refresh_path_label()
+
+    def refresh_path_label(self):
+        if not hasattr(self, "path_label"):
+            return
+        self.path_label.set_full_text(self.display_path)
+
+    def set_display_path(self, path):
+        self.display_path = path
+        self.refresh_path_label()
 
     def _setup_shortcuts(self):
         QShortcut(QKeySequence("Ctrl+L"), self).activated.connect(self.output.clear)
@@ -338,6 +394,9 @@ class Terminal(QWidget):
             self.process.write(("exit" + line_ending).encode(encoding, errors="replace"))
 
     def mousePressEvent(self, event):
+        if self._embedded:
+            super().mousePressEvent(event)
+            return
         if (
             event.button() == Qt.MouseButton.LeftButton
             and event.position().y() <= self.header.height()
@@ -345,6 +404,7 @@ class Terminal(QWidget):
             self._drag_pos = (
                 event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             )
+            self.grabMouse()
             event.accept()
             return
         super().mousePressEvent(event)
@@ -358,6 +418,8 @@ class Terminal(QWidget):
 
     def mouseReleaseEvent(self, event):
         self._drag_pos = None
+        if QWidget.mouseGrabber() is self:
+            self.releaseMouse()
         super().mouseReleaseEvent(event)
 
     def closeEvent(self, event: QCloseEvent):
