@@ -1,5 +1,6 @@
 import base64
 import binascii
+from collections import deque
 import html
 import io
 import json
@@ -9,31 +10,43 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from PIL import Image as PillowImage
-from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QPoint, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QAction,
-    QActionGroup,
     QBrush,
     QColor,
     QFont,
     QImage,
     QImageReader,
+    QKeySequence,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication,
-    QComboBox,
+    QButtonGroup,
+    QCheckBox,
     QColorDialog,
+    QComboBox,
+    QDockWidget,
     QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
+    QPushButton,
     QScrollArea,
+    QSlider,
     QSpinBox,
     QToolBar,
+    QToolButton,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -42,17 +55,34 @@ _MAX_CANVAS_SIZE = 4096
 _MAX_PROJECT_BYTES = 128 * 1024 * 1024
 _MAX_PROJECT_OPERATIONS = 50000
 _TOOLS = (
-    ("Brush", "brush"),
-    ("Pixel", "pixel"),
-    ("Eraser", "eraser"),
-    ("Line", "line"),
-    ("Rectangle", "rectangle"),
-    ("Ellipse", "ellipse"),
-    ("Text", "text"),
-    ("Texture", "texture"),
-    ("Picker", "picker"),
+    ("BRUSH", "brush", "B", "Freehand smooth stroke (B)"),
+    ("PIXEL", "pixel", "P", "Grid-snapped pixel brush (P)"),
+    ("ERASER", "eraser", "E", "Erase to transparency (E)"),
+    ("FILL", "fill", "G", "Flood-fill contiguous region (G)"),
+    ("LINE", "line", "L", "Straight line segment (L)"),
+    ("RECT", "rectangle", "R", "Rectangle outline or filled box (R)"),
+    ("ELLIPSE", "ellipse", "O", "Ellipse / circle outline or filled (O)"),
+    ("TEXT", "text", "T", "Place crisp text on canvas (T)"),
+    ("TEXTURE", "texture", "X", "Fill region with pattern tile (X)"),
+    ("PICKER", "picker", "I", "Sample color from canvas (I)"),
 )
 _TEXTURES = ("Dots", "Grid", "Diagonal", "Cross", "Checker")
+_SWATCHES = (
+    "#00FF41",
+    "#00CC33",
+    "#008F11",
+    "#FFFFFF",
+    "#B0B0B0",
+    "#404040",
+    "#000000",
+    "#FF4141",
+    "#FF9F1C",
+    "#FFE600",
+    "#00E5FF",
+    "#3B82F6",
+    "#A855F7",
+    "#FF4DFF",
+)
 
 
 class PaintError(RuntimeError):
@@ -156,6 +186,7 @@ def _validate_operation(operation):
         "stroke",
         "pixel",
         "eraser",
+        "fill",
         "line",
         "rectangle",
         "ellipse",
@@ -169,6 +200,13 @@ def _validate_operation(operation):
     if kind in {"stroke", "pixel", "eraser"}:
         if not _operation_points(operation):
             raise PaintError("The project contains an empty drawing path.")
+    if kind == "fill":
+        try:
+            x, y = float(operation["x"]), float(operation["y"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise PaintError("The project contains invalid fill coordinates.") from error
+        if not math.isfinite(x) or not math.isfinite(y):
+            raise PaintError("The project contains invalid fill coordinates.")
     if kind in {"line", "rectangle", "ellipse", "texture"}:
         bounds = operation.get("bounds")
         if not isinstance(bounds, list) or len(bounds) != 4:
@@ -203,10 +241,40 @@ def _validate_operation(operation):
             raise PaintError("The project contains an unsupported embedded image.")
 
 
+def _flood_fill_image(image, start_x, start_y, fill_color):
+    width = image.width()
+    height = image.height()
+    if width <= 0 or height <= 0:
+        return
+    sx = max(0, min(int(round(start_x)), width - 1))
+    sy = max(0, min(int(round(start_y)), height - 1))
+
+    target_rgba = image.pixel(sx, sy)
+    replacement_rgba = QColor(fill_color).rgba()
+    if target_rgba == replacement_rgba:
+        return
+
+    visited = bytearray(width * height)
+    queue = deque([(sx, sy)])
+    visited[sy * width + sx] = 1
+
+    while queue:
+        x, y = queue.popleft()
+        image.setPixel(x, y, replacement_rgba)
+        for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if 0 <= nx < width and 0 <= ny < height:
+                idx = ny * width + nx
+                if not visited[idx] and image.pixel(nx, ny) == target_rgba:
+                    visited[idx] = 1
+                    queue.append((nx, ny))
+
+
 class PaintCanvas(QWidget):
     changed = Signal()
     text_requested = Signal(QPointF)
     color_picked = Signal(QColor)
+    cursor_moved = Signal(int, int)
+    zoom_changed = Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -218,12 +286,16 @@ class PaintCanvas(QWidget):
         self.brush_size = 5
         self.pixel_size = 8
         self.texture = "Dots"
+        self.fill_shapes = False
         self.zoom = 1.0
         self._drawing = False
+        self._panning = False
+        self._pan_start = QPoint()
         self._start = QPointF()
         self._end = QPointF()
         self._points = []
         self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.CrossCursor)
         self.new_canvas(512, 512)
 
     def sizeHint(self):
@@ -243,8 +315,12 @@ class PaintCanvas(QWidget):
         self.update()
 
     def set_zoom(self, zoom):
-        self.zoom = max(0.25, min(float(zoom), 4.0))
+        clamped = max(0.25, min(float(zoom), 4.0))
+        if abs(clamped - self.zoom) < 1e-4:
+            return
+        self.zoom = clamped
         self._resize_to_image()
+        self.zoom_changed.emit(round(self.zoom * 100))
 
     def new_canvas(self, width, height, background=None):
         width, height = _safe_canvas_size(width, height)
@@ -276,7 +352,10 @@ class PaintCanvas(QWidget):
         )
         self.image = converted
         self.operations = [
-            {"kind": "image", "data": base64.b64encode(_image_png_bytes(converted)).decode("ascii")}
+            {
+                "kind": "image",
+                "data": base64.b64encode(_image_png_bytes(converted)).decode("ascii"),
+            }
         ]
         self.redo_operations = []
         self._resize_to_image()
@@ -322,6 +401,7 @@ class PaintCanvas(QWidget):
         operation = self.redo_operations.pop()
         self.operations.append(operation)
         self._apply_operation(operation)
+        self.update()
         self.changed.emit()
 
     def _render_operations(self):
@@ -333,6 +413,14 @@ class PaintCanvas(QWidget):
         self.update()
 
     def _apply_operation(self, operation):
+        if operation["kind"] == "fill":
+            _flood_fill_image(
+                self.image,
+                float(operation["x"]),
+                float(operation["y"]),
+                _color_from_operation(operation),
+            )
+            return
         painter = QPainter(self.image)
         self._paint_operation(painter, operation)
         painter.end()
@@ -343,6 +431,14 @@ class PaintCanvas(QWidget):
             image = QImage.fromData(base64.b64decode(operation["data"]))
             painter.drawImage(QPointF(0, 0), image)
             return
+        if kind == "fill":
+            _flood_fill_image(
+                self.image,
+                float(operation["x"]),
+                float(operation["y"]),
+                _color_from_operation(operation),
+            )
+            return
 
         color = _color_from_operation(operation)
         if kind == "background":
@@ -351,27 +447,14 @@ class PaintCanvas(QWidget):
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, kind != "pixel")
-        if kind == "eraser":
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
-            pen = QPen(
-                Qt.GlobalColor.white,
-                max(1, int(operation.get("width", 1))),
-                Qt.PenStyle.SolidLine,
-                Qt.PenCapStyle.RoundCap,
-                Qt.PenJoinStyle.RoundJoin,
-            )
-            points = _operation_points(operation)
-            painter.setPen(pen)
-            path = QPainterPath(QPointF(*points[0]))
-            for x, y in points[1:]:
-                path.lineTo(x, y)
-            if len(points) == 1:
-                painter.drawPoint(QPointF(*points[0]))
+        if kind in {"eraser", "stroke"}:
+            if kind == "eraser":
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+                pen_color = Qt.GlobalColor.white
             else:
-                painter.drawPath(path)
-        elif kind == "stroke":
+                pen_color = color
             pen = QPen(
-                color,
+                pen_color,
                 max(1, int(operation.get("width", 1))),
                 Qt.PenStyle.SolidLine,
                 Qt.PenCapStyle.RoundCap,
@@ -394,16 +477,18 @@ class PaintCanvas(QWidget):
                 painter.drawRect(QRectF(x, y, size, size))
         elif kind in {"line", "rectangle", "ellipse"}:
             x, y, width, height = operation["bounds"]
+            stroke_width = max(1, int(operation.get("width", 1)))
+            filled = bool(operation.get("filled", False))
             painter.setPen(
                 QPen(
                     color,
-                    max(1, int(operation.get("width", 1))),
+                    stroke_width,
                     Qt.PenStyle.SolidLine,
                     Qt.PenCapStyle.RoundCap,
                     Qt.PenJoinStyle.RoundJoin,
                 )
             )
-            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setBrush(QBrush(color) if filled else Qt.BrushStyle.NoBrush)
             bounds = QRectF(x, y, width, height).normalized()
             if kind == "line":
                 painter.drawLine(bounds.topLeft(), bounds.bottomRight())
@@ -419,8 +504,8 @@ class PaintCanvas(QWidget):
             )
             painter.drawRect(QRectF(x, y, width, height).normalized())
         elif kind == "text":
-            font = QFont("Arial")
-            font.setPixelSize(max(1, int(operation.get("size", 24))))
+            font = QFont("Consolas")
+            font.setPixelSize(max(12, int(operation.get("size", 24))))
             painter.setFont(font)
             painter.setPen(color)
             painter.drawText(
@@ -446,12 +531,51 @@ class PaintCanvas(QWidget):
         if not self._points or self._points[-1] != pair:
             self._points.append(pair)
 
+    def _scroll_area(self):
+        parent = self.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QScrollArea):
+                return parent
+            parent = parent.parentWidget()
+        return None
+
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta > 0:
+                self.set_zoom(self.zoom + 0.25)
+            elif delta < 0:
+                self.set_zoom(self.zoom - 0.25)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
     def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self._panning = True
+            self._pan_start = event.globalPosition().toPoint()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
         if event.button() != Qt.MouseButton.LeftButton:
             return
         point = self._image_point(event.position())
+        self.cursor_moved.emit(int(round(point.x())), int(round(point.y())))
         if self.tool == "picker":
-            self.color_picked.emit(self.image.pixelColor(round(point.x()), round(point.y())))
+            self.color_picked.emit(
+                self.image.pixelColor(round(point.x()), round(point.y()))
+            )
+            return
+        if self.tool == "fill":
+            self.add_operation(
+                {
+                    "kind": "fill",
+                    "x": point.x(),
+                    "y": point.y(),
+                    "color": self.color.name(),
+                    "alpha": self.color.alpha(),
+                }
+            )
             return
         if self.tool == "text":
             self.text_requested.emit(point)
@@ -465,15 +589,36 @@ class PaintCanvas(QWidget):
         self.update()
 
     def mouseMoveEvent(self, event):
+        if self._panning:
+            area = self._scroll_area()
+            if area is not None:
+                current = event.globalPosition().toPoint()
+                delta = current - self._pan_start
+                self._pan_start = current
+                area.horizontalScrollBar().setValue(
+                    area.horizontalScrollBar().value() - delta.x()
+                )
+                area.verticalScrollBar().setValue(
+                    area.verticalScrollBar().value() - delta.y()
+                )
+            event.accept()
+            return
+
+        point = self._image_point(event.position())
+        self.cursor_moved.emit(int(round(point.x())), int(round(point.y())))
         if not self._drawing:
             return
-        point = self._image_point(event.position())
         self._end = point
         if self.tool in {"brush", "pixel", "eraser"}:
             self._record_point(point)
         self.update()
 
     def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.MiddleButton and self._panning:
+            self._panning = False
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            event.accept()
+            return
         if not self._drawing or event.button() != Qt.MouseButton.LeftButton:
             return
         self._end = self._image_point(event.position())
@@ -512,6 +657,8 @@ class PaintCanvas(QWidget):
                 "alpha": alpha,
                 "width": width,
             }
+            if self.tool in {"rectangle", "ellipse"}:
+                operation["filled"] = bool(self.fill_shapes)
             if self.tool == "texture":
                 operation["texture"] = self.texture
         else:
@@ -529,7 +676,7 @@ class PaintCanvas(QWidget):
         tile_size = 16
         for y in range(0, self.image.height(), tile_size):
             for x in range(0, self.image.width(), tile_size):
-                shade = 58 if (x // tile_size + y // tile_size) % 2 else 38
+                shade = 44 if (x // tile_size + y // tile_size) % 2 else 28
                 painter.fillRect(
                     QRectF(x, y, tile_size, tile_size),
                     QColor(shade, shade, shade),
@@ -549,6 +696,7 @@ class PaintCanvas(QWidget):
                 "color": self.color.name(),
                 "alpha": self.color.alpha(),
                 "width": self.brush_size,
+                "filled": self.fill_shapes,
                 "texture": self.texture,
             }
             self._paint_operation(painter, preview)
@@ -562,6 +710,12 @@ class PaintCanvas(QWidget):
                 "size": self.pixel_size,
             }
             self._paint_operation(painter, preview)
+
+        border_pen = QPen(QColor("#00FF41"), max(1.0, 1.0 / self.zoom))
+        border_pen.setCosmetic(True)
+        painter.setPen(border_pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(QRectF(0, 0, self.image.width(), self.image.height()))
         painter.end()
 
     def to_svg(self):
@@ -575,58 +729,186 @@ class PaintWindow(QMainWindow):
         self.project_path = None
         self.source_image_path = None
         self._dirty = False
-        self._tool_actions = {}
+        self._tool_buttons = {}
         self.setWindowTitle("Universal Vault Paint")
-        self.resize(1120, 780)
-        self.setMinimumSize(720, 520)
+        self.resize(1220, 820)
+        self.setMinimumSize(820, 560)
         self.setWindowFlag(Qt.WindowType.Window, True)
         self.setAcceptDrops(True)
         self.setStyleSheet(
-            "QMainWindow, QWidget { background: #000000; color: #00FF41; "
-            "font-family: Consolas, monospace; }"
-            "QToolBar { background: #0a0a0a; border: 0; spacing: 4px; }"
-            "QToolButton, QPushButton { background: #111111; color: #00FF41; "
-            "padding: 6px 9px; border: 0; }"
-            "QToolButton:hover, QPushButton:hover { background: #1b1b1b; }"
-            "QLineEdit, QSpinBox, QComboBox { background: #0a0a0a; "
-            "color: #00FF41; border: 1px solid #1b1b1b; padding: 4px; }"
-            "QScrollArea { border: 1px solid #1b1b1b; background: #080808; }"
-            "QStatusBar { background: #0a0a0a; color: #00FF41; }"
+            """
+            QMainWindow, QWidget {
+                background-color: #000000;
+                color: #00FF41;
+                font-family: Consolas, monospace;
+            }
+            QToolBar {
+                background-color: #0a0a0a;
+                border-bottom: 1px solid #162816;
+                spacing: 4px;
+                padding: 4px 6px;
+            }
+            QToolButton, QPushButton {
+                background-color: #111111;
+                color: #00FF41;
+                border: 1px solid #1b2e1b;
+                padding: 6px 10px;
+                font-size: 11px;
+                font-weight: bold;
+            }
+            QToolButton:hover, QPushButton:hover {
+                background-color: #182618;
+                border: 1px solid #00FF41;
+            }
+            QToolButton:pressed, QPushButton:pressed {
+                background-color: #00FF41;
+                color: #000000;
+            }
+            QToolButton:checked, QPushButton:checked {
+                background-color: #003366;
+                color: #00FF41;
+                border: 1px solid #00FF41;
+            }
+            QDockWidget {
+                background-color: #050505;
+                color: #00FF41;
+                font-weight: bold;
+            }
+            QDockWidget::title {
+                background-color: #0a0a0a;
+                color: #00FF41;
+                padding: 7px 10px;
+                border-bottom: 1px solid #162816;
+                text-align: left;
+            }
+            QFrame#panelCard {
+                background-color: #080808;
+                border: 1px solid #162816;
+            }
+            QLabel#sectionTitle {
+                color: #888888;
+                font-size: 10px;
+                font-weight: bold;
+                letter-spacing: 1px;
+                background: transparent;
+            }
+            QLabel#valueBadge {
+                color: #00FF41;
+                background-color: #0a0a0a;
+                border: 1px solid #1b2e1b;
+                padding: 2px 6px;
+                font-size: 11px;
+            }
+            QSpinBox, QComboBox {
+                background-color: #0a0a0a;
+                color: #00FF41;
+                border: 1px solid #1b2e1b;
+                padding: 4px 6px;
+                font-size: 11px;
+            }
+            QSpinBox:focus, QComboBox:focus {
+                border: 1px solid #00FF41;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #0a0a0a;
+                color: #00FF41;
+                selection-background-color: #003366;
+            }
+            QSlider::groove:horizontal {
+                height: 4px;
+                background: #141f14;
+            }
+            QSlider::sub-page:horizontal {
+                background: #00FF41;
+            }
+            QSlider::handle:horizontal {
+                background: #00FF41;
+                width: 10px;
+                margin: -4px 0;
+            }
+            QCheckBox {
+                color: #00FF41;
+                spacing: 6px;
+                font-size: 11px;
+                background: transparent;
+            }
+            QCheckBox::indicator {
+                width: 14px;
+                height: 14px;
+                border: 1px solid #00FF41;
+                background: #0a0a0a;
+            }
+            QCheckBox::indicator:checked {
+                background: #00FF41;
+            }
+            QScrollArea {
+                border: none;
+                background-color: #050505;
+            }
+            QScrollBar:vertical, QScrollBar:horizontal {
+                background: #0a0a0a;
+                width: 10px;
+                height: 10px;
+            }
+            QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
+                background: #1b2e1b;
+            }
+            QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {
+                background: #00FF41;
+            }
+            QStatusBar {
+                background-color: #0a0a0a;
+                color: #00FF41;
+                border-top: 1px solid #162816;
+                font-size: 11px;
+            }
+            """
         )
 
         self.canvas = PaintCanvas(self)
         self.canvas.changed.connect(self._on_canvas_changed)
         self.canvas.text_requested.connect(self._insert_text)
         self.canvas.color_picked.connect(self._set_color)
-        self._create_actions()
+        self.canvas.cursor_moved.connect(self._update_cursor_status)
+        self.canvas.zoom_changed.connect(self._sync_zoom_controls)
+
+        self._create_top_toolbar()
+        self._create_tools_dock()
+        self._create_properties_dock()
+        self._setup_shortcuts()
 
         scroll_area = QScrollArea(self)
         scroll_area.setWidgetResizable(False)
         scroll_area.setAlignment(Qt.AlignmentFlag.AlignCenter)
         scroll_area.setWidget(self.canvas)
         self.setCentralWidget(scroll_area)
-        self.statusBar().showMessage(
-            "Transparent 512 x 512 canvas. Choose a tool and draw."
-        )
+
+        self._setup_status_bar()
+        self._set_color(self.canvas.color)
+        self._set_tool("brush")
         self._dirty = False
         self._update_title()
+        self._update_history_actions()
 
-    def _create_actions(self):
-        file_toolbar = QToolBar("Canvas", self)
+    def _create_top_toolbar(self):
+        file_toolbar = QToolBar("Studio Bar", self)
         file_toolbar.setMovable(False)
-        self.addToolBar(file_toolbar)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, file_toolbar)
+
         actions = (
-            ("NEW", self.new_canvas, "Ctrl+N"),
-            ("OPEN", self.open_file, "Ctrl+O"),
-            ("SAVE", self.save_current, "Ctrl+S"),
-            ("SAVE XML", self.save_project, "Ctrl+Shift+S"),
-            ("EXPORT", self.export_artwork, ""),
-            ("UNDO", self.undo, "Ctrl+Z"),
-            ("REDO", self.redo, "Ctrl+Y"),
+            ("NEW", self.new_canvas, "Ctrl+N", "Create a new transparent canvas"),
+            ("OPEN", self.open_file, "Ctrl+O", "Open an image or Paint XML project"),
+            ("SAVE", self.save_current, "Ctrl+S", "Save changes to current file"),
+            ("SAVE XML", self.save_project, "Ctrl+Shift+S", "Save editable XML project"),
+            ("EXPORT", self.export_artwork, "", "Export as PNG, JPEG, SVG, ICO, or XML"),
+            ("UNDO", self.undo, "Ctrl+Z", "Undo last operation"),
+            ("REDO", self.redo, "Ctrl+Y", "Redo undone operation"),
         )
-        for label, callback, shortcut in actions:
+        for label, callback, shortcut, tip in actions:
             action = QAction(label, self)
-            action.setShortcut(shortcut)
+            if shortcut:
+                action.setShortcut(shortcut)
+            action.setToolTip(tip)
             action.triggered.connect(callback)
             file_toolbar.addAction(action)
             if label == "UNDO":
@@ -634,70 +916,303 @@ class PaintWindow(QMainWindow):
             elif label == "REDO":
                 self._redo_action = action
 
-        tool_toolbar = QToolBar("Drawing Tools", self)
-        tool_toolbar.setMovable(False)
-        self.addToolBar(tool_toolbar)
-        group = QActionGroup(self)
-        group.setExclusive(True)
-        for label, tool in _TOOLS:
-            action = QAction(label, self)
-            action.setCheckable(True)
-            action.setActionGroup(group)
-            action.triggered.connect(
+        spacer = QWidget(self)
+        spacer.setSizePolicy(
+            spacer.sizePolicy().horizontalPolicy().Expanding,
+            spacer.sizePolicy().verticalPolicy().Preferred,
+        )
+        file_toolbar.addWidget(spacer)
+
+        zoom_out_btn = QToolButton(self)
+        zoom_out_btn.setText("−")
+        zoom_out_btn.setToolTip("Zoom Out (Ctrl+-)")
+        zoom_out_btn.clicked.connect(lambda: self.canvas.set_zoom(self.canvas.zoom - 0.25))
+        file_toolbar.addWidget(zoom_out_btn)
+
+        self.zoom_input = QSpinBox(self)
+        self.zoom_input.setRange(25, 400)
+        self.zoom_input.setSingleStep(25)
+        self.zoom_input.setValue(100)
+        self.zoom_input.setSuffix("%")
+        self.zoom_input.setToolTip("Canvas Zoom (Ctrl + Mouse Wheel)")
+        self.zoom_input.valueChanged.connect(
+            lambda value: self.canvas.set_zoom(value / 100)
+        )
+        file_toolbar.addWidget(self.zoom_input)
+
+        zoom_in_btn = QToolButton(self)
+        zoom_in_btn.setText("+")
+        zoom_in_btn.setToolTip("Zoom In (Ctrl++)")
+        zoom_in_btn.clicked.connect(lambda: self.canvas.set_zoom(self.canvas.zoom + 0.25))
+        file_toolbar.addWidget(zoom_in_btn)
+
+        reset_zoom_btn = QToolButton(self)
+        reset_zoom_btn.setText("100%")
+        reset_zoom_btn.setToolTip("Reset Zoom to 100% (Ctrl+0)")
+        reset_zoom_btn.clicked.connect(lambda: self.canvas.set_zoom(1.0))
+        file_toolbar.addWidget(reset_zoom_btn)
+
+    def _create_tools_dock(self):
+        dock = QDockWidget("TOOLS", self)
+        dock.setAllowedAreas(
+            Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea
+        )
+        dock.setFeatures(
+            QDockWidget.DockWidgetFeature.DockWidgetMovable
+            | QDockWidget.DockWidgetFeature.DockWidgetFloatable
+        )
+
+        container = QWidget(dock)
+        container.setFixedWidth(164)
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+
+        grid_card = QFrame(container)
+        grid_card.setObjectName("panelCard")
+        grid_layout = QGridLayout(grid_card)
+        grid_layout.setContentsMargins(6, 6, 6, 6)
+        grid_layout.setSpacing(5)
+
+        self._tool_group = QButtonGroup(self)
+        self._tool_group.setExclusive(True)
+
+        for idx, (label, tool, key, tip) in enumerate(_TOOLS):
+            btn = QToolButton(grid_card)
+            btn.setText(f"{label}\n[{key}]")
+            btn.setToolTip(tip)
+            btn.setCheckable(True)
+            btn.setMinimumSize(68, 46)
+            btn.clicked.connect(
                 lambda _checked=False, selected=tool: self._set_tool(selected)
             )
-            tool_toolbar.addAction(action)
-            self._tool_actions[tool] = action
-        self._tool_actions["brush"].setChecked(True)
+            self._tool_group.addButton(btn)
+            self._tool_buttons[tool] = btn
+            grid_layout.addWidget(btn, idx // 2, idx % 2)
 
-        tool_toolbar.addSeparator()
-        tool_toolbar.addWidget(QLabel(" Size "))
-        self.size_input = QSpinBox(self)
-        self.size_input.setRange(1, 200)
-        self.size_input.setValue(5)
-        self.size_input.setToolTip("Brush or shape outline size")
-        self.size_input.valueChanged.connect(
-            lambda value: setattr(self.canvas, "brush_size", value)
+        layout.addWidget(grid_card)
+
+        hint_card = QFrame(container)
+        hint_card.setObjectName("panelCard")
+        hint_layout = QVBoxLayout(hint_card)
+        hint_layout.setContentsMargins(8, 8, 8, 8)
+        hint_layout.setSpacing(4)
+        hint_title = QLabel("NAVIGATION")
+        hint_title.setObjectName("sectionTitle")
+        hint_layout.addWidget(hint_title)
+        hint_body = QLabel("• Ctrl+Wheel: Zoom\n• Middle Drag: Pan\n• Ctrl+S: Save")
+        hint_body.setStyleSheet("color: #888888; font-size: 10px; background: transparent;")
+        hint_layout.addWidget(hint_body)
+        layout.addWidget(hint_card)
+
+        layout.addStretch(1)
+        dock.setWidget(container)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
+
+    def _create_properties_dock(self):
+        dock = QDockWidget("INSPECTOR", self)
+        dock.setAllowedAreas(
+            Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea
         )
-        tool_toolbar.addWidget(self.size_input)
-
-        tool_toolbar.addWidget(QLabel(" Pixel "))
-        self.pixel_input = QSpinBox(self)
-        self.pixel_input.setRange(1, 64)
-        self.pixel_input.setValue(8)
-        self.pixel_input.setToolTip("Pixel-art block size")
-        self.pixel_input.valueChanged.connect(
-            lambda value: setattr(self.canvas, "pixel_size", value)
+        dock.setFeatures(
+            QDockWidget.DockWidgetFeature.DockWidgetMovable
+            | QDockWidget.DockWidgetFeature.DockWidgetFloatable
         )
-        tool_toolbar.addWidget(self.pixel_input)
 
-        self.color_action = QAction("COLOR", self)
-        self.color_action.triggered.connect(self._choose_color)
-        tool_toolbar.addAction(self.color_action)
-        self._set_color(self.canvas.color)
+        container = QWidget(dock)
+        container.setFixedWidth(250)
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
 
-        tool_toolbar.addWidget(QLabel(" Texture "))
-        self.texture_input = QComboBox(self)
+        # Color Card
+        color_card = QFrame(container)
+        color_card.setObjectName("panelCard")
+        color_layout = QVBoxLayout(color_card)
+        color_layout.setContentsMargins(8, 8, 8, 8)
+        color_layout.setSpacing(6)
+
+        color_hdr = QHBoxLayout()
+        color_title = QLabel("ACTIVE COLOR")
+        color_title.setObjectName("sectionTitle")
+        color_hdr.addWidget(color_title)
+        color_hdr.addStretch()
+        self.color_hex_lbl = QLabel("#00FF41")
+        self.color_hex_lbl.setObjectName("valueBadge")
+        color_hdr.addWidget(self.color_hex_lbl)
+        color_layout.addLayout(color_hdr)
+
+        self.color_preview_btn = QPushButton("PICK CUSTOM COLOR", color_card)
+        self.color_preview_btn.setFixedHeight(32)
+        self.color_preview_btn.clicked.connect(self._choose_color)
+        color_layout.addWidget(self.color_preview_btn)
+
+        swatch_grid = QGridLayout()
+        swatch_grid.setSpacing(4)
+        for idx, hex_code in enumerate(_SWATCHES):
+            swatch = QPushButton(color_card)
+            swatch.setFixedSize(28, 22)
+            swatch.setToolTip(hex_code)
+            swatch.setStyleSheet(
+                f"background-color: {hex_code}; border: 1px solid #2b2b2b; padding: 0;"
+            )
+            swatch.clicked.connect(
+                lambda _checked=False, c=hex_code: self._apply_swatch(c)
+            )
+            swatch_grid.addWidget(swatch, idx // 7, idx % 7)
+        color_layout.addLayout(swatch_grid)
+        layout.addWidget(color_card)
+
+        # Stroke & Opacity Card
+        stroke_card = QFrame(container)
+        stroke_card.setObjectName("panelCard")
+        stroke_layout = QVBoxLayout(stroke_card)
+        stroke_layout.setContentsMargins(8, 8, 8, 8)
+        stroke_layout.setSpacing(6)
+
+        stroke_title = QLabel("BRUSH & OPACITY")
+        stroke_title.setObjectName("sectionTitle")
+        stroke_layout.addWidget(stroke_title)
+
+        self.size_input, self.size_slider = self._add_slider_row(
+            stroke_layout, "Size", 1, 200, 5, self._on_brush_size_changed
+        )
+        self.pixel_input, self.pixel_slider = self._add_slider_row(
+            stroke_layout, "Pixel", 1, 64, 8, self._on_pixel_size_changed
+        )
+        self.alpha_input, self.alpha_slider = self._add_slider_row(
+            stroke_layout, "Alpha", 0, 255, 255, self._on_alpha_changed
+        )
+        layout.addWidget(stroke_card)
+
+        # Shape & Pattern Card
+        options_card = QFrame(container)
+        options_card.setObjectName("panelCard")
+        options_layout = QVBoxLayout(options_card)
+        options_layout.setContentsMargins(8, 8, 8, 8)
+        options_layout.setSpacing(6)
+
+        options_title = QLabel("SHAPE & PATTERN")
+        options_title.setObjectName("sectionTitle")
+        options_layout.addWidget(options_title)
+
+        self.fill_checkbox = QCheckBox("Fill Rectangle / Ellipse", options_card)
+        self.fill_checkbox.toggled.connect(
+            lambda checked: setattr(self.canvas, "fill_shapes", checked)
+        )
+        options_layout.addWidget(self.fill_checkbox)
+
+        tex_row = QHBoxLayout()
+        tex_lbl = QLabel("Texture:")
+        tex_lbl.setStyleSheet("font-size: 11px; background: transparent;")
+        tex_row.addWidget(tex_lbl)
+        self.texture_input = QComboBox(options_card)
         self.texture_input.addItems(_TEXTURES)
         self.texture_input.currentTextChanged.connect(
             lambda value: setattr(self.canvas, "texture", value)
         )
-        tool_toolbar.addWidget(self.texture_input)
+        tex_row.addWidget(self.texture_input, stretch=1)
+        options_layout.addLayout(tex_row)
+        layout.addWidget(options_card)
 
-        tool_toolbar.addWidget(QLabel(" Zoom "))
-        self.zoom_input = QSpinBox(self)
-        self.zoom_input.setRange(25, 400)
-        self.zoom_input.setValue(100)
-        self.zoom_input.setSuffix("%")
-        self.zoom_input.valueChanged.connect(
-            lambda value: self.canvas.set_zoom(value / 100)
+        layout.addStretch(1)
+        dock.setWidget(container)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+
+    def _add_slider_row(self, parent_layout, label_text, minimum, maximum, initial, callback):
+        top_row = QHBoxLayout()
+        lbl = QLabel(label_text)
+        lbl.setStyleSheet("font-size: 11px; background: transparent;")
+        top_row.addWidget(lbl)
+        top_row.addStretch()
+
+        spin = QSpinBox(self)
+        spin.setRange(minimum, maximum)
+        spin.setValue(initial)
+        spin.setFixedWidth(64)
+        top_row.addWidget(spin)
+        parent_layout.addLayout(top_row)
+
+        slider = QSlider(Qt.Orientation.Horizontal, self)
+        slider.setRange(minimum, maximum)
+        slider.setValue(initial)
+        parent_layout.addWidget(slider)
+
+        def sync_from_spin(val):
+            slider.blockSignals(True)
+            slider.setValue(val)
+            slider.blockSignals(False)
+            callback(val)
+
+        def sync_from_slider(val):
+            spin.blockSignals(True)
+            spin.setValue(val)
+            spin.blockSignals(False)
+            callback(val)
+
+        spin.valueChanged.connect(sync_from_spin)
+        slider.valueChanged.connect(sync_from_slider)
+        return spin, slider
+
+    def _setup_shortcuts(self):
+        for _label, tool, key, _tip in _TOOLS:
+            QShortcut(QKeySequence(key), self).activated.connect(
+                lambda selected=tool: self._set_tool(selected)
+            )
+        QShortcut(QKeySequence("Ctrl+="), self).activated.connect(
+            lambda: self.canvas.set_zoom(self.canvas.zoom + 0.25)
         )
-        tool_toolbar.addWidget(self.zoom_input)
-        self._update_history_actions()
+        QShortcut(QKeySequence("Ctrl+-"), self).activated.connect(
+            lambda: self.canvas.set_zoom(self.canvas.zoom - 0.25)
+        )
+        QShortcut(QKeySequence("Ctrl+0"), self).activated.connect(
+            lambda: self.canvas.set_zoom(1.0)
+        )
+
+    def _setup_status_bar(self):
+        status = self.statusBar()
+        self.status_msg_lbl = QLabel("READY")
+        self.status_msg_lbl.setStyleSheet("background: transparent; padding-left: 6px;")
+        status.addWidget(self.status_msg_lbl, stretch=1)
+
+        self.coords_lbl = QLabel("X: 0  Y: 0")
+        self.coords_lbl.setStyleSheet("background: transparent; padding: 0 10px;")
+        status.addPermanentWidget(self.coords_lbl)
+
+        self.dims_lbl = QLabel("512 × 512 px")
+        self.dims_lbl.setStyleSheet("background: transparent; padding: 0 10px;")
+        status.addPermanentWidget(self.dims_lbl)
+
+    def _update_cursor_status(self, x, y):
+        self.coords_lbl.setText(f"X: {x}  Y: {y}")
+
+    def _sync_zoom_controls(self, pct):
+        self.zoom_input.blockSignals(True)
+        self.zoom_input.setValue(pct)
+        self.zoom_input.blockSignals(False)
+
+    def _on_brush_size_changed(self, value):
+        self.canvas.brush_size = int(value)
+
+    def _on_pixel_size_changed(self, value):
+        self.canvas.pixel_size = int(value)
+
+    def _on_alpha_changed(self, value):
+        updated = QColor(self.canvas.color)
+        updated.setAlpha(int(value))
+        self.canvas.color = updated
+
+    def _apply_swatch(self, hex_code):
+        color = QColor(hex_code)
+        color.setAlpha(self.canvas.color.alpha())
+        self._set_color(color)
 
     def _set_tool(self, tool):
         self.canvas.tool = tool
-        self.statusBar().showMessage(f"{tool.title()} tool selected.")
+        btn = self._tool_buttons.get(tool)
+        if btn is not None and not btn.isChecked():
+            btn.setChecked(True)
+        self.status_msg_lbl.setText(f"TOOL: {tool.upper()}")
 
     def _choose_color(self):
         color = QColorDialog.getColor(
@@ -711,12 +1226,24 @@ class PaintWindow(QMainWindow):
 
     def _set_color(self, color):
         self.canvas.color = QColor(color)
-        self.color_action.setText(f"COLOR {self.canvas.color.name().upper()}")
+        hex_name = self.canvas.color.name().upper()
+        self.color_hex_lbl.setText(hex_name)
+        text_fg = "#000000" if self.canvas.color.lightness() > 130 else "#00FF41"
+        self.color_preview_btn.setStyleSheet(
+            f"background-color: {hex_name}; color: {text_fg}; "
+            "border: 1px solid #00FF41; font-weight: bold;"
+        )
+        if hasattr(self, "alpha_input"):
+            self.alpha_input.blockSignals(True)
+            self.alpha_input.setValue(self.canvas.color.alpha())
+            self.alpha_input.blockSignals(False)
+        if hasattr(self, "alpha_slider"):
+            self.alpha_slider.blockSignals(True)
+            self.alpha_slider.setValue(self.canvas.color.alpha())
+            self.alpha_slider.blockSignals(False)
 
     def _insert_text(self, point):
-        from PySide6.QtWidgets import QInputDialog
-
-        text, accepted = QInputDialog.getText(self, "Add Logo Text", "Text:")
+        text, accepted = QInputDialog.getText(self, "Add Text", "Text:")
         if not accepted or not text:
             return
         self.canvas.add_operation(
@@ -727,15 +1254,13 @@ class PaintWindow(QMainWindow):
                 "text": text,
                 "color": self.canvas.color.name(),
                 "alpha": self.canvas.color.alpha(),
-                "size": self.canvas.brush_size * 6,
+                "size": max(12, self.canvas.brush_size * 5),
             }
         )
 
     def new_canvas(self):
         if not self._confirm_discard():
             return
-        from PySide6.QtWidgets import QInputDialog
-
         width, accepted = QInputDialog.getInt(
             self, "New Canvas", "Width (pixels):", 512, 1, _MAX_CANVAS_SIZE
         )
@@ -751,7 +1276,8 @@ class PaintWindow(QMainWindow):
         self.source_image_path = None
         self._dirty = False
         self._update_title()
-        self.statusBar().showMessage(f"New transparent canvas: {width} x {height}.")
+        self.dims_lbl.setText(f"{width} × {height} px")
+        self.status_msg_lbl.setText(f"NEW CANVAS ({width} × {height})")
 
     def open_file(self):
         if not self._confirm_discard():
@@ -785,7 +1311,10 @@ class PaintWindow(QMainWindow):
                 self.source_image_path = path.resolve()
                 self._dirty = False
                 self._update_title()
-            self.statusBar().showMessage(f"Opened {path.name}.")
+            self.dims_lbl.setText(
+                f"{self.canvas.image.width()} × {self.canvas.image.height()} px"
+            )
+            self.status_msg_lbl.setText(f"OPENED: {path.name}")
         except (OSError, PaintError, ET.ParseError) as error:
             QMessageBox.critical(self, "Open Artwork", str(error))
 
@@ -835,7 +1364,7 @@ class PaintWindow(QMainWindow):
             self.project_path = path
             self._dirty = False
             self._update_title()
-            self.statusBar().showMessage(f"Saved editable project: {path}")
+            self.status_msg_lbl.setText(f"SAVED XML: {path.name}")
         except (OSError, PaintError) as error:
             QMessageBox.critical(self, "Save Paint Project", str(error))
 
@@ -847,7 +1376,7 @@ class PaintWindow(QMainWindow):
             self._save_image_to(self.source_image_path)
             self._dirty = False
             self._update_title()
-            self.statusBar().showMessage(f"Saved image: {self.source_image_path}")
+            self.status_msg_lbl.setText(f"SAVED: {self.source_image_path.name}")
         except (OSError, PaintError) as error:
             QMessageBox.critical(self, "Save Image", str(error))
 
@@ -963,7 +1492,7 @@ class PaintWindow(QMainWindow):
                     raise PaintError(f"Could not export image to {path}.")
             else:
                 raise PaintError("Choose PNG, JPEG, SVG, ICO, or XML output.")
-            self.statusBar().showMessage(f"Exported artwork: {path}")
+            self.status_msg_lbl.setText(f"EXPORTED: {path.name}")
         except (OSError, PaintError) as error:
             QMessageBox.critical(self, "Export Artwork", str(error))
 
@@ -1060,6 +1589,11 @@ def _svg_operation(operation, texture_ids):
             f'<rect width="100%" height="100%" fill="{color}" '
             f'fill-opacity="{opacity:g}"/>'
         )
+    if kind == "fill":
+        return (
+            f'<rect width="100%" height="100%" fill="{color}" '
+            f'fill-opacity="{opacity * 0.25:g}"/>'
+        )
     if kind == "image":
         data = operation["data"]
         return (
@@ -1093,6 +1627,8 @@ def _svg_operation(operation, texture_ids):
     if kind in {"line", "rectangle", "ellipse"}:
         x, y, width, height = operation["bounds"]
         stroke_width = max(1, int(operation.get("width", 1)))
+        filled = bool(operation.get("filled", False))
+        fill_attr = f'fill="{color}" fill-opacity="{opacity:g}"' if filled else 'fill="none"'
         if kind == "line":
             return (
                 f'<path d="M {x:g} {y:g} L {x + width:g} {y + height:g}" '
@@ -1102,12 +1638,12 @@ def _svg_operation(operation, texture_ids):
         if kind == "rectangle":
             return (
                 f'<rect x="{x:g}" y="{y:g}" width="{width:g}" height="{height:g}" '
-                f'fill="none" stroke="{color}" stroke-opacity="{opacity:g}" '
+                f'{fill_attr} stroke="{color}" stroke-opacity="{opacity:g}" '
                 f'stroke-width="{stroke_width}"/>'
             )
         return (
             f'<ellipse cx="{x + width / 2:g}" cy="{y + height / 2:g}" '
-            f'rx="{width / 2:g}" ry="{height / 2:g}" fill="none" '
+            f'rx="{width / 2:g}" ry="{height / 2:g}" {fill_attr} '
             f'stroke="{color}" stroke-opacity="{opacity:g}" stroke-width="{stroke_width}"/>'
         )
     if kind == "texture":
@@ -1121,7 +1657,7 @@ def _svg_operation(operation, texture_ids):
         text = html.escape(str(operation.get("text", "")))
         return (
             f'<text x="{float(operation["x"]):g}" y="{float(operation["y"]):g}" '
-            f'font-family="Arial" font-size="{max(1, int(operation.get("size", 24)))}" '
+            f'font-family="Consolas" font-size="{max(12, int(operation.get("size", 24)))}" '
             f'fill="{color}" fill-opacity="{opacity:g}">{text}</text>'
         )
     return ""
