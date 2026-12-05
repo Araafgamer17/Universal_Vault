@@ -116,6 +116,7 @@ Universal_Vault/
 └── main.py           # Main application entry point (Universal Vault Archive Manager)
 
 ```
+
 ---
 
 ## Preview
